@@ -14,6 +14,7 @@ import {
   ScrollView,
   Linking,
   Alert,
+  useWindowDimensions,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Haptics from "expo-haptics";
@@ -119,6 +120,8 @@ const getInitialMessage = (name: string | null, lang: string): Message => {
 };
 
 export default function ChatScreen() {
+  const { width } = useWindowDimensions();
+  const compact = width < 480;
   const { t, language } = useLanguage();
   const { setChatActive, notifyReply } = useChatUnread();
   const params = useLocalSearchParams<{ prefill?: string; startMeeting?: string }>();
@@ -1279,7 +1282,13 @@ export default function ChatScreen() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
                 <Pressable
                   onPress={() => playMessage(item.id, item.content, item.assignedAgent || "Higgins")}
+                  accessibilityRole="button"
+                  accessibilityLabel={playingMsgId === item.id ? t.chat.speakerStop : t.chat.speakerPlay}
                   style={({ pressed }) => [{
+                    minWidth: 44,
+                    minHeight: 44,
+                    alignItems: "center",
+                    justifyContent: "center",
                     paddingHorizontal: 6,
                     paddingVertical: 2,
                     borderRadius: 10,
@@ -1302,6 +1311,10 @@ export default function ChatScreen() {
                   <Pressable
                     onPress={cycleSpeed}
                     style={({ pressed }) => [{
+                      minWidth: 44,
+                      minHeight: 44,
+                      alignItems: "center",
+                      justifyContent: "center",
                       paddingHorizontal: 5,
                       paddingVertical: 1,
                       borderRadius: 8,
@@ -1335,9 +1348,9 @@ export default function ChatScreen() {
       >
 
         {/* Header */}
-        <View style={styles.header}>
+        <View style={[styles.header, compact && styles.headerCompact]}>
           <HigginsAvatar size={42} />
-          <View style={{ flex: 1 }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={styles.headerName}>{t.chat.title}</Text>
             <View style={styles.headerStatus}>
               <View style={[styles.headerStatusDot, { backgroundColor: mcCloudOnline ? "#34D399" : "#FF4D6A" }]} />
@@ -1349,7 +1362,13 @@ export default function ChatScreen() {
           {/* Export chat knop */}
           {messages.length > 0 && (
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t.chat.exportChat}
               style={({ pressed }) => [{
+                minWidth: 44,
+                minHeight: 44,
+                alignItems: "center",
+                justifyContent: "center",
                 paddingHorizontal: 8,
                 paddingVertical: 4,
                 borderRadius: 8,
@@ -1366,13 +1385,15 @@ export default function ChatScreen() {
           {Platform.OS !== "web" && (
             <Animated.View style={{ transform: [{ scale: meetingPulseAnim }] }}>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={isMeetingRecording ? t.chat.meetingBannerStop : t.chat.meetingButton}
                 style={[styles.meetingButton, isMeetingRecording && styles.meetingButtonActive]}
                 onPress={handleMeetingPress}
               >
                 <Text style={styles.meetingButtonIcon}>{isMeetingRecording ? "⏹" : "🎤"}</Text>
-                <Text style={[styles.meetingButtonLabel, isMeetingRecording && { color: C.red }]}>
+                {(!compact || isMeetingRecording) && <Text style={[styles.meetingButtonLabel, isMeetingRecording && { color: C.red }]}>
                   {isMeetingRecording ? formatDuration(meetingDuration) : t.chat.meetingButton}
-                </Text>
+                </Text>}
               </Pressable>
             </Animated.View>
           )}
@@ -1420,10 +1441,12 @@ export default function ChatScreen() {
         )}
 
         {/* Input bar */}
-        <View style={styles.inputRow}>
+        <View style={[styles.inputRow, compact && styles.inputRowCompact]}>
           {Platform.OS !== "web" && (
             <Animated.View style={{ transform: [{ scale: pulseAnim }] }}>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={isRecording ? t.chat.speakerStop : t.chat.voiceMemo}
                 style={[styles.voiceButton, isRecording && styles.voiceButtonActive]}
                 onPress={handleVoicePress}
               >
@@ -1434,6 +1457,8 @@ export default function ChatScreen() {
 
           {/* Paperclip / bijlage knop */}
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t.chat.uploadButton}
             style={({ pressed }) => [styles.attachButton, pressed && { opacity: 0.7 }, isUploading && { opacity: 0.4 }]}
             onPress={handleUploadPdf}
             disabled={isUploading || isLoading}
@@ -1446,6 +1471,7 @@ export default function ChatScreen() {
 
           <TextInput
             style={styles.input}
+            accessibilityLabel={t.chat.placeholder}
             value={input}
             onChangeText={setInput}
             placeholder={t.chat.placeholder}
@@ -1468,6 +1494,8 @@ export default function ChatScreen() {
           )}
 
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t.chat.sendButton}
             style={({ pressed }) => [
               styles.sendButton,
               (!input.trim() || isLoading) && styles.sendButtonDisabled,
@@ -1541,11 +1569,12 @@ export default function ChatScreen() {
 
 const styles = StyleSheet.create({
   header: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.border, backgroundColor: C.surface },
+  headerCompact: { gap: 6, paddingHorizontal: 12 },
   headerName: { fontSize: 16, fontWeight: "800", color: C.text, fontFamily: FONT_BOLD },
   headerStatus: { flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2 },
   headerStatusDot: { width: 6, height: 6, borderRadius: 3 },
   headerStatusText: { fontSize: 11, color: C.cyan, fontFamily: FONT, letterSpacing: 0.3 },
-  meetingButton: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20, backgroundColor: C.surface2, borderWidth: 1, borderColor: C.cyanBorder },
+  meetingButton: { flexDirection: "row", alignItems: "center", gap: 5, minWidth: 44, minHeight: 44, justifyContent: "center", paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20, backgroundColor: C.surface2, borderWidth: 1, borderColor: C.cyanBorder },
   meetingButtonActive: { backgroundColor: C.redDim, borderColor: C.red },
   meetingButtonIcon: { fontSize: 16 },
   meetingButtonLabel: { fontSize: 12, fontWeight: "700", color: C.cyan, fontFamily: FONT_BOLD },
@@ -1595,10 +1624,12 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(10,12,14,0.85)",
   },
   voiceButton: { width: 44, height: 44, borderRadius: 22, backgroundColor: C.surface2, borderWidth: 1, borderColor: C.cyanBorder, alignItems: "center", justifyContent: "center" },
+  inputRowCompact: { paddingHorizontal: 12, gap: 6 },
   voiceButtonActive: { backgroundColor: "rgba(255,77,106,0.2)", borderColor: C.red },
   voiceButtonIcon: { fontSize: 18 },
   input: {
     flex: 1,
+    minWidth: 0,
     minHeight: 44,
     maxHeight: 120,
     backgroundColor: "rgba(255,255,255,0.06)",
@@ -1606,7 +1637,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 12,
     color: C.text,
-    fontSize: 15,
+    fontSize: 16,
     fontFamily: FONT,
     borderWidth: 1,
     borderColor: "rgba(0,212,212,0.25)",

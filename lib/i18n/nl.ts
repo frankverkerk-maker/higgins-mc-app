@@ -26,6 +26,10 @@ export const nl = {
     tower: "Tower",
     docs: "Documenten",
     settings: "Instellingen",
+    commandCompact: "Start",
+    teamCompact: "Team",
+    docsCompact: "Docs",
+    settingsCompact: "Instel.",
   },
 
   // ─── Onboarding ──────────────────────────────────────────────────────────────
@@ -228,6 +232,7 @@ export const nl = {
     legendPublic: "Openbare afdeling",
     legendClassified: "Afgeschermde afdeling",
     longPressHint: "Houd ingedrukt om Higgins een opdracht te geven over deze afdeling",
+    askHiggins: "Bespreek met Higgins",
     commandPrefix: "Higgins, ik heb een opdracht voor de afdeling",
   },
 

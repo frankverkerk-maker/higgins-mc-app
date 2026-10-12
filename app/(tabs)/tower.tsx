@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { Text, View, ScrollView, StyleSheet, Platform, Pressable, ActivityIndicator } from "react-native";
+import { Text, View, ScrollView, StyleSheet, Platform, Pressable, ActivityIndicator, useWindowDimensions } from "react-native";
 import { useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import { TowerFloorCard } from "@/components/tower-floor-card";
@@ -8,8 +8,11 @@ import { useLanguage } from "@/lib/language-provider";
 import { useEdition } from "@/lib/edition-provider";
 import { useTeamFeed } from "@/lib/team-feed";
 import { projectTower } from "@/lib/tower-directory";
+import { MIN_TOUCH_SIZE, mobileLayout } from "@/lib/mobile-layout";
 
 export default function TowerScreen() {
+  const { width, fontScale } = useWindowDimensions();
+  const { compact } = mobileLayout(width, fontScale);
   const { t } = useLanguage();
   const { edition } = useEdition();
   const router = useRouter();
@@ -37,9 +40,9 @@ export default function TowerScreen() {
   return (
     <ScreenContainer className="p-0">
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <View style={styles.header}>
-          <Text style={styles.towerIcon}>🏢</Text>
-          <Text style={styles.title}>{t.tower.title}</Text>
+        <View style={[styles.header, compact && styles.headerCompact]}>
+          <Text style={[styles.towerIcon, compact && styles.iconCompact]}>🏢</Text>
+          <Text style={[styles.title, compact && styles.titleCompact]}>{t.tower.title}</Text>
           <Text style={styles.subtitle}>
             {projection.floors.length} {t.tower.subtitle} · {projection.totalAgents} {t.tower.agents} · {projection.departmentCount} {t.tower.departments}
           </Text>
@@ -55,7 +58,7 @@ export default function TowerScreen() {
           </Pressable>
         </View>
 
-        <View style={styles.towerContainer}>
+        <View style={[styles.towerContainer, compact && styles.towerCompact]}>
           {projection.floors.map(floor => (
             <TowerFloorCard
               key={floor.number}
@@ -64,6 +67,7 @@ export default function TowerScreen() {
               live={live}
               agentLabel={t.tower.agents}
               longPressHint={t.tower.longPressHint}
+              actionLabel={t.tower.askHiggins}
               onToggle={toggleFloor}
               onLongPress={requestThroughHiggins}
             />
@@ -82,14 +86,18 @@ export default function TowerScreen() {
 const styles = StyleSheet.create({
   scrollContent: { paddingBottom: 100 },
   header: { alignItems: "center", paddingTop: 24, paddingBottom: 16, paddingHorizontal: 20 },
+  headerCompact: { paddingTop: 12, paddingBottom: 12, paddingHorizontal: 12 },
+  iconCompact: { fontSize: 28, marginBottom: 4 },
+  titleCompact: { fontSize: 24 },
   towerIcon: { fontSize: 40, marginBottom: 8 },
   title: { fontSize: 28, fontWeight: "700", color: "#ECEDEE", fontFamily: Platform.OS === "ios" ? "Avenir-Heavy" : undefined },
   subtitle: { fontSize: 14, color: "#9BA1A6", marginTop: 4, textAlign: "center" },
-  sourceRow: { flexDirection: "row", alignItems: "center", marginTop: 8, padding: 6 },
+  sourceRow: { flexDirection: "row", alignItems: "center", justifyContent: "center", marginTop: 4, padding: 6, minHeight: MIN_TOUCH_SIZE, maxWidth: "100%" },
   sourceDot: { width: 6, height: 6, borderRadius: 3, marginRight: 6 },
-  sourceText: { fontSize: 11, color: "#9BA1A6" },
+  sourceText: { fontSize: 12, lineHeight: 18, color: "#9BA1A6", flexShrink: 1, textAlign: "center" },
   loading: { marginLeft: 8 },
   towerContainer: { paddingHorizontal: 16, gap: 8 },
+  towerCompact: { paddingHorizontal: 12 },
   legend: { paddingHorizontal: 20, paddingTop: 20, paddingBottom: 40, gap: 8 },
   legendRow: { flexDirection: "row", alignItems: "center" },
   legendDot: { width: 8, height: 8, borderRadius: 4, marginRight: 8 },

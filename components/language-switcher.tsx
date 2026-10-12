@@ -57,6 +57,9 @@ export function LanguageSwitcher() {
     <View>
       {/* Trigger knop */}
       <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${current.label} · ${LANGUAGES.map(lang => lang.label).join(" / ")}`}
+        accessibilityState={{ expanded: open }}
         style={({ pressed }) => [s.trigger, pressed && { opacity: 0.75 }]}
         onPress={() => {
           if (Platform.OS !== "web") {
@@ -86,6 +89,9 @@ export function LanguageSwitcher() {
                 {LANGUAGES.map((lang, idx) => (
                   <Pressable
                     key={lang.code}
+                    accessibilityRole="button"
+                    accessibilityLabel={lang.label}
+                    accessibilityState={{ selected: lang.code === language }}
                     style={({ pressed }) => [
                       s.option,
                       lang.code === language && s.optionActive,
@@ -116,6 +122,9 @@ const s = StyleSheet.create({
   trigger: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "center",
+    minHeight: 44,
+    minWidth: 64,
     gap: 4,
     backgroundColor: C.cyanDim,
     borderWidth: 1,
@@ -174,6 +183,7 @@ const s = StyleSheet.create({
   option: {
     flexDirection: "row",
     alignItems: "center",
+    minHeight: 48,
     gap: 10,
     paddingHorizontal: 16,
     paddingVertical: 13,

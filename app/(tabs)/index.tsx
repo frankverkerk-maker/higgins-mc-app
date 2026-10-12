@@ -8,6 +8,7 @@ import {
   Platform,
   Pressable,
   Animated,
+  useWindowDimensions,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/screen-container";
@@ -19,6 +20,7 @@ import * as Haptics from "expo-haptics";
 import { USER_NAME_KEY } from "@/app/onboarding";
 import { trpc } from "@/lib/trpc";
 import { useLanguage } from "@/lib/language-provider";
+import { mobileLayout } from "@/lib/mobile-layout";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 const C = {
@@ -83,6 +85,8 @@ function buildAgentPulse(t: any) {
 export default function DashboardScreen() {
   const router = useRouter();
   const { t, language } = useLanguage();
+  const { width, fontScale } = useWindowDimensions();
+  const { compact } = mobileLayout(width, fontScale);
   const PRIORITIES = buildPriorities(t);
   const QUICK_COMMANDS = buildQuickCommands(t);
   const AGENT_PULSE = buildAgentPulse(t);
@@ -247,14 +251,14 @@ export default function DashboardScreen() {
         showsVerticalScrollIndicator={false}
       >
         {/* ── Header met logo + taalwisselaar ── */}
-        <View style={s.header}>
+        <View style={[s.header, compact && s.headerCompact]}>
           <View style={s.headerLeft}>
             <HigginsAvatar size={36} />
             <View style={{ marginLeft: 10 }}>
               <Text style={s.title}>{t.dashboard.title}</Text>
             </View>
             {/* Weerbadge naast logo */}
-            {dailyQuery.data?.weather && (
+            {!compact && dailyQuery.data?.weather && (
               <View style={s.weatherBadge}>
                 <Text style={s.weatherBadgeIcon}>{dailyQuery.data.weather.icon ?? "🌡️"}</Text>
                 <Text style={s.weatherBadgeText}>
@@ -319,27 +323,27 @@ export default function DashboardScreen() {
           {expandedSection === "weather" && dailyQuery.data?.weather && (
             <View style={s.infoCardBody}>
               <View style={s.weatherGrid}>
-                <View style={s.weatherItem}>
+                <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>{dailyQuery.data.weather.tempMax}°/{dailyQuery.data.weather.tempMin}°</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Max/Min" : "Max/Min"}</Text>
                 </View>
-                <View style={s.weatherItem}>
+                <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>{dailyQuery.data.weather.feelsLike}°C</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Gefühlt" : language === "en" ? "Feels like" : "Gevoeld"}</Text>
                 </View>
-                <View style={s.weatherItem}>
+                <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>{dailyQuery.data.weather.windSpeed} km/h</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Wind" : "Wind"}</Text>
                 </View>
-                <View style={s.weatherItem}>
+                <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>{dailyQuery.data.weather.humidity}%</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Luftfeuchtigkeit" : language === "en" ? "Humidity" : "Vochtigheid"}</Text>
                 </View>
-                <View style={s.weatherItem}>
+                <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>UV {dailyQuery.data.weather.uvIndex}</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "UV-Index" : "UV-index"}</Text>
                 </View>
-                <View style={s.weatherItem}>
+                <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>{dailyQuery.data.weather.precipitation} mm</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Niederschlag" : language === "en" ? "Precipitation" : "Neerslag"}</Text>
                 </View>
@@ -509,6 +513,7 @@ export default function DashboardScreen() {
                 key={cmd.id}
                 style={({ pressed }) => [
                   s.commandCard,
+                  compact && s.twoColumnItem,
                   pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
                 ]}
                 onPress={() => {
@@ -574,6 +579,7 @@ const s = StyleSheet.create({
     alignItems: "center",
     flex: 1,
   },
+  headerCompact: { flexDirection: "column", alignItems: "stretch", gap: 10, paddingVertical: 14 },
   headerRight: {
     flexDirection: "row",
     alignItems: "center",
@@ -696,6 +702,8 @@ const s = StyleSheet.create({
   },
   briefCta: {
     alignSelf: "flex-start",
+    minHeight: 44,
+    justifyContent: "center",
     paddingHorizontal: 16,
     paddingVertical: 9,
     backgroundColor: C.cyan,
@@ -785,6 +793,8 @@ const s = StyleSheet.create({
   approvalButtons: { flexDirection: "row", gap: 8, marginTop: 4 },
   btnApprove: {
     flex: 1,
+    minHeight: 44,
+    justifyContent: "center",
     paddingVertical: 10,
     borderRadius: 10,
     alignItems: "center",
@@ -800,6 +810,8 @@ const s = StyleSheet.create({
   },
   btnReject: {
     flex: 1,
+    minHeight: 44,
+    justifyContent: "center",
     paddingVertical: 10,
     borderRadius: 10,
     alignItems: "center",
@@ -893,11 +905,13 @@ const s = StyleSheet.create({
     shadowRadius: 10,
   },
   commandIcon: { fontSize: 22 },
+  twoColumnItem: { width: "48%" },
   commandLabel: {
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: "700",
     color: C.text,
     textAlign: "center",
+    paddingHorizontal: 6,
     fontFamily: FONT_BOLD,
     letterSpacing: 0.2,
   },

@@ -8,6 +8,7 @@ import { SidebarNav } from "@/components/sidebar-nav";
 import { useColors } from "@/hooks/use-colors";
 import { useLanguage } from "@/lib/language-provider";
 import { useChatUnread } from "@/lib/chat-unread-provider";
+import { MIN_TOUCH_SIZE, mobileLayout } from "@/lib/mobile-layout";
 
 /** True when the device is wide enough for a sidebar (iPad ≥ 768pt) */
 function useIsPad(): boolean {
@@ -21,9 +22,11 @@ export default function TabLayout() {
   const isPad = useIsPad();
   const { t } = useLanguage();
   const { unread } = useChatUnread();
+  const { width, fontScale } = useWindowDimensions();
+  const layout = mobileLayout(width, fontScale);
 
   // Ensure enough room: icon (26) + label (10) + padding top (10) + safe area bottom
-  const bottomPadding = Platform.OS === "web" ? 14 : Math.max(insets.bottom, 16);
+  const bottomPadding = Math.max(insets.bottom, Platform.OS === "web" ? 14 : 16);
   const tabBarHeight = 64 + bottomPadding;
 
   // On iPad: hide the bottom tab bar completely (sidebar handles navigation)
@@ -50,13 +53,16 @@ export default function TabLayout() {
         headerShown: false,
         tabBarButton: HapticTab,
         tabBarStyle,
+        tabBarHideOnKeyboard: true,
+        tabBarLabelPosition: "below-icon",
+        tabBarItemStyle: { minHeight: 48, minWidth: MIN_TOUCH_SIZE },
         tabBarInactiveTintColor: "#5A6472",
         tabBarLabelStyle: {
-          fontSize: 10,
+          fontSize: layout.tabFontSize,
           fontWeight: "600",
           marginTop: 3,
           fontFamily: Platform.OS === "ios" ? "Avenir" : undefined,
-          letterSpacing: 0.3,
+          letterSpacing: layout.tabLabelLetterSpacing,
         },
         tabBarIconStyle: {
           marginBottom: 0,
@@ -67,6 +73,8 @@ export default function TabLayout() {
         name="index"
         options={{
           title: t.tabs.command,
+          tabBarLabel: layout.compact ? t.tabs.commandCompact : t.tabs.command,
+          tabBarAccessibilityLabel: t.tabs.command,
           tabBarIcon: ({ color }) => (
             <IconSymbol size={26} name="house.fill" color={color} />
           ),
@@ -76,6 +84,7 @@ export default function TabLayout() {
         name="chat"
         options={{
           title: t.tabs.chat,
+          tabBarAccessibilityLabel: t.tabs.chat,
           tabBarBadge: unread > 0 ? unread : undefined,
           tabBarBadgeStyle: {
             backgroundColor: "#FF4D6A",
@@ -92,6 +101,8 @@ export default function TabLayout() {
         name="agents"
         options={{
           title: t.tabs.teamPulse,
+          tabBarLabel: layout.compact ? t.tabs.teamCompact : t.tabs.teamPulse,
+          tabBarAccessibilityLabel: t.tabs.teamPulse,
           tabBarIcon: ({ color }) => (
             <IconSymbol size={26} name="person.2.fill" color={color} />
           ),
@@ -101,6 +112,7 @@ export default function TabLayout() {
         name="tower"
         options={{
           title: t.tabs.tower,
+          tabBarAccessibilityLabel: t.tabs.tower,
           tabBarIcon: ({ color }) => (
             <IconSymbol size={26} name="building.2.fill" color={color} />
           ),
@@ -110,6 +122,8 @@ export default function TabLayout() {
         name="docs"
         options={{
           title: t.tabs.docs,
+          tabBarLabel: layout.compact ? t.tabs.docsCompact : t.tabs.docs,
+          tabBarAccessibilityLabel: t.tabs.docs,
           tabBarIcon: ({ color }) => (
             <IconSymbol size={26} name="doc.on.doc.fill" color={color} />
           ),
@@ -119,6 +133,8 @@ export default function TabLayout() {
         name="settings"
         options={{
           title: t.tabs.settings,
+          tabBarLabel: layout.compact ? t.tabs.settingsCompact : t.tabs.settings,
+          tabBarAccessibilityLabel: t.tabs.settings,
           tabBarIcon: ({ color }) => (
             <IconSymbol size={26} name="gearshape.fill" color={color} />
           ),

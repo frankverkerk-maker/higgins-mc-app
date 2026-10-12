@@ -434,7 +434,7 @@
 - [x] Preview toont elf niveaus met 91 canonieke agents en Nathalie op Executive Office; Elena Vasquez blijft JLC.
 - [x] 59 tests geslaagd, 1 overgeslagen; TypeScript 0 fouten; Expo-web- en Express-serverbuild geslaagd.
 - [x] Herstelcheckpoint 7d3fc27c opgeslagen en veilig naar de GitHub-samenwerkingsbranch gepusht.
-- [ ] Productie-uitrol afzonderlijk vaststellen; checkpoint en GitHub-push zijn geen bewijs van deployment.
+- [x] Productie-uitrol bevestigd op 12 oktober: live Tower toont elf niveaus en de animatieversie van Fase 48.
 
 ## Fase 48: Interactieve Higgins Tower-navigatie
 - [x] Verdiepingskaart per niveau: duidelijk zichtbare afdelingskleur op hover en toetsenbordfocus, subtiele schaalvergroting en drukfeedback.
@@ -442,4 +442,14 @@
 - [x] Toegankelijke buttonlabels, expanded-status en reduced-motion-ondersteuning; touchbediening en Higgins-longpress blijven behouden.
 - [x] Webpreview handmatig getest: hover border Executive Office wordt goud, achtergrond kleurt mee; wisseling Executive Office → Einstein Lab behoudt 11 niveaus en 91 agents.
 - [x] 64 tests geslaagd, 1 overgeslagen; TypeScript 0 fouten; web- en serverproductiebuild geslaagd.
-- [ ] Herstelcheckpoint opslaan en afzonderlijk controleren of de gepubliceerde versie is bijgewerkt.
+- [x] Checkpoint 9b936c4d opgeslagen; productiecontrole 12 oktober: alle elf uitklap-, fade- en pijltransities werken, geen JS-animatiefouten, hover/focus correct.
+
+## Fase 49: Kleine schermen en touch-interacties
+- [x] Nulmeting: Command-header overlapt op 320 px; verversacties te klein; tik op Tower-agenttekst sluit de hele kaart.
+- [x] Tower-bediening naar aparte header verplaatst; scrollen of agenttekst aanraken klapt de kaart niet meer dicht. Touchactie ‘Bespreek met Higgins’ zichtbaar gemaakt; longpress blijft ondersteund.
+- [x] Compacte Tower-header, gestapelde agentnaam/rol, minder dubbele velden, leesbare tekst; elf niveaus en whitelabelregels blijven ongewijzigd.
+- [x] Kleinere schermen: geen overlappende Command-header; tweekolomsactiekaarten; korte tablabels met volledige accessibilitylabels; grotere taal-, ververs-, audio- en exportbediening (44 px).
+- [x] Onafhankelijke Chromium mobiele-webemulatie met touch: 320×568, 375×667, 390×844, 430×932 en 768×1024; 20 route/formaatgevallen zonder horizontale overflow, kleine gemeten touchzones of JS-fouten. Tower open/wissel/sluit en agentteksttap geslaagd op alle vijf formaten.
+- [x] Reduced-motion touchtest op dezelfde vijf formaten geslaagd; swipe-scroll sluit de Tower niet; zichtbare Higgins-actie en longpress vullen alleen de chatopdracht in zonder verzending. Landscape 844×390 en beperkt chatvenster 390×420 passen zonder overflow.
+- [x] 73 tests geslaagd, 1 overgeslagen; TypeScript 0 fouten; web- en serverbuild groen.
+- [ ] Herstelcheckpoint opslaan en productie-uitrol afzonderlijk controleren. Geen fysieke iPhone/iPad/Safari-certificering geclaimd.

@@ -28,6 +28,10 @@ export const de: Translations = {
     tower: "Tower",
     docs: "Dokumente",
     settings: "Einstellungen",
+    commandCompact: "Start",
+    teamCompact: "Team",
+    docsCompact: "Dok.",
+    settingsCompact: "Setup",
   },
 
   // ─── Onboarding ──────────────────────────────────────────────────────────────
@@ -229,6 +233,7 @@ export const de: Translations = {
     legendPublic: "Öffentliche Abteilung",
     legendClassified: "Klassifizierte Abteilung",
     longPressHint: "Gedrückt halten, um Higgins einen Auftrag für diese Abteilung zu geben",
+    askHiggins: "Mit Higgins besprechen",
     commandPrefix: "Higgins, ich habe einen Auftrag für die Abteilung",
   },
 
