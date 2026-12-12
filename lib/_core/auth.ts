@@ -11,119 +11,65 @@ export type User = {
   lastSignedIn: Date;
 };
 
-export async function getSessionToken(): Promise<string | null> {
-  try {
-    // Web platform uses cookie-based auth, no manual token management needed
-    if (Platform.OS === "web") {
-      console.log("[Auth] Web platform uses cookie-based auth, skipping token retrieval");
-      return null;
-    }
+// Lifecycle counter, not a credential or owner claim.
+let generation = 0;
+const listeners = new Set<() => void>();
+export const getAuthGeneration = () => generation;
+export function invalidateAuthState() {
+  generation += 1;
+  listeners.forEach(listener => listener());
+}
+export function subscribeAuthChanges(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 
-    // Use SecureStore for native
-    console.log("[Auth] Getting session token...");
-    const token = await SecureStore.getItemAsync(SESSION_TOKEN_KEY);
-    console.log(
-      "[Auth] Session token retrieved from SecureStore:",
-      token ? "present" : "missing",
-    );
-    return token;
-  } catch (error) {
-    console.error("[Auth] Failed to get session token:", error);
-    return null;
+export function parseAuthenticatedUser(value: unknown): User | null {
+  if (!value || typeof value !== "object") return null;
+  const user = value as Record<string, unknown>;
+  if (!Number.isSafeInteger(user.id) || (user.id as number) <= 0 || typeof user.openId !== "string" || !user.openId.trim()) return null;
+  for (const key of ["name", "email", "loginMethod"]) {
+    if (user[key] !== null && typeof user[key] !== "string") return null;
   }
+  const signedIn = user.lastSignedIn;
+  if (!(signedIn instanceof Date) && typeof signedIn !== "string") return null;
+  const date = new Date(signedIn);
+  if (!Number.isFinite(date.getTime())) return null;
+  return { id: user.id as number, openId: user.openId, name: user.name as string | null, email: user.email as string | null, loginMethod: user.loginMethod as string | null, lastSignedIn: date };
+}
+
+export async function getSessionToken(): Promise<string | null> {
+  if (Platform.OS === "web") return null;
+  try { return await SecureStore.getItemAsync(SESSION_TOKEN_KEY); }
+  catch { return null; }
 }
 
 export async function setSessionToken(token: string): Promise<void> {
-  try {
-    // Web platform uses cookie-based auth, no manual token management needed
-    if (Platform.OS === "web") {
-      console.log("[Auth] Web platform uses cookie-based auth, skipping token storage");
-      return;
-    }
-
-    // Use SecureStore for native
-    console.log("[Auth] Setting session token...");
-    await SecureStore.setItemAsync(SESSION_TOKEN_KEY, token);
-    console.log("[Auth] Session token stored in SecureStore successfully");
-  } catch (error) {
-    console.error("[Auth] Failed to set session token:", error);
-    throw error;
-  }
+  if (Platform.OS !== "web") await SecureStore.setItemAsync(SESSION_TOKEN_KEY, token);
 }
 
 export async function removeSessionToken(): Promise<void> {
-  try {
-    // Web platform uses cookie-based auth, logout is handled by server clearing cookie
-    if (Platform.OS === "web") {
-      console.log("[Auth] Web platform uses cookie-based auth, skipping token removal");
-      return;
-    }
-
-    // Use SecureStore for native
-    console.log("[Auth] Removing session token...");
-    await SecureStore.deleteItemAsync(SESSION_TOKEN_KEY);
-    console.log("[Auth] Session token removed from SecureStore successfully");
-  } catch (error) {
-    console.error("[Auth] Failed to remove session token:", error);
-  }
+  // HttpOnly web cookie is ended by the existing API logout.
+  if (Platform.OS !== "web") await SecureStore.deleteItemAsync(SESSION_TOKEN_KEY);
 }
 
+/** Display cache only; never proof of account authentication or MC ownership. */
 export async function getUserInfo(): Promise<User | null> {
   try {
-    console.log("[Auth] Getting user info...");
-
-    let info: string | null = null;
-    if (Platform.OS === "web") {
-      // Use localStorage for web
-      info = window.localStorage.getItem(USER_INFO_KEY);
-    } else {
-      // Use SecureStore for native
-      info = await SecureStore.getItemAsync(USER_INFO_KEY);
-    }
-
-    if (!info) {
-      console.log("[Auth] No user info found");
-      return null;
-    }
-    const user = JSON.parse(info);
-    console.log("[Auth] User info retrieved:", user);
-    return user;
-  } catch (error) {
-    console.error("[Auth] Failed to get user info:", error);
-    return null;
-  }
+    const raw = Platform.OS === "web"
+      ? (typeof window !== "undefined" ? window.localStorage.getItem(USER_INFO_KEY) : null)
+      : await SecureStore.getItemAsync(USER_INFO_KEY);
+    return raw ? parseAuthenticatedUser(JSON.parse(raw)) : null;
+  } catch { return null; }
 }
 
 export async function setUserInfo(user: User): Promise<void> {
-  try {
-    console.log("[Auth] Setting user info...", user);
-
-    if (Platform.OS === "web") {
-      // Use localStorage for web
-      window.localStorage.setItem(USER_INFO_KEY, JSON.stringify(user));
-      console.log("[Auth] User info stored in localStorage successfully");
-      return;
-    }
-
-    // Use SecureStore for native
-    await SecureStore.setItemAsync(USER_INFO_KEY, JSON.stringify(user));
-    console.log("[Auth] User info stored in SecureStore successfully");
-  } catch (error) {
-    console.error("[Auth] Failed to set user info:", error);
-  }
+  if (Platform.OS === "web") window.localStorage.setItem(USER_INFO_KEY, JSON.stringify(user));
+  else await SecureStore.setItemAsync(USER_INFO_KEY, JSON.stringify(user));
 }
 
 export async function clearUserInfo(): Promise<void> {
-  try {
-    if (Platform.OS === "web") {
-      // Use localStorage for web
-      window.localStorage.removeItem(USER_INFO_KEY);
-      return;
-    }
-
-    // Use SecureStore for native
-    await SecureStore.deleteItemAsync(USER_INFO_KEY);
-  } catch (error) {
-    console.error("[Auth] Failed to clear user info:", error);
-  }
+  if (Platform.OS === "web") {
+    if (typeof window !== "undefined") window.localStorage.removeItem(USER_INFO_KEY);
+  } else await SecureStore.deleteItemAsync(USER_INFO_KEY);
 }

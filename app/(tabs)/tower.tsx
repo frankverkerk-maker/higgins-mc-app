@@ -6,32 +6,33 @@ import { TowerFloorCard } from "@/components/tower-floor-card";
 import { ScreenContainer } from "@/components/screen-container";
 import { useLanguage } from "@/lib/language-provider";
 import { useEdition } from "@/lib/edition-provider";
-import { useTeamFeed } from "@/lib/team-feed";
+import { useTeamFeed, directoryCopy } from "@/lib/team-feed";
 import { projectTower } from "@/lib/tower-directory";
 import { MIN_TOUCH_SIZE, mobileLayout } from "@/lib/mobile-layout";
 
 export default function TowerScreen() {
   const { width, fontScale } = useWindowDimensions();
   const { compact } = mobileLayout(width, fontScale);
-  const { t } = useLanguage();
-  const { edition } = useEdition();
+  const { t, language } = useLanguage();
+  const copy = directoryCopy(language);
+  const { edition, ready } = useEdition();
   const router = useRouter();
   const [expandedFloor, setExpandedFloor] = useState<number | null>(null);
-  const { team, departments, source, loading, refresh } = useTeamFeed(edition);
+  const { team, departments, edition: effectiveEdition, source, loading, error, refresh } = useTeamFeed(edition, { ready });
   const projection = useMemo(() => projectTower(
-    team, departments, edition, source === "live", t.tower.otherDepartments,
-  ), [team, departments, edition, source, t.tower.otherDepartments]);
+    team, departments, effectiveEdition, source === "live", t.tower.otherDepartments,
+  ), [team, departments, effectiveEdition, source, t.tower.otherDepartments]);
   const live = source === "live";
-  const sourceLabel = live ? t.tower.sourceLive : source === "stale"
-    ? t.tower.sourceStale : t.tower.sourceBuiltin;
+  const sourceLabel = loading ? copy.refreshing : live ? copy.live : source === "stale"
+    ? copy.stale : t.tower.sourceBuiltin;
 
   const toggleFloor = useCallback((number: number) => {
-    if (Platform.OS !== "web") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (Platform.OS !== "web") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setExpandedFloor(previous => previous === number ? null : number);
   }, []);
 
   const requestThroughHiggins = useCallback((label: string) => {
-    if (Platform.OS !== "web") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    if (Platform.OS !== "web") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     router.push({ pathname: "/(tabs)/chat", params: {
       prefill: `${t.tower.commandPrefix} ${label}: `,
     } });
@@ -49,6 +50,8 @@ export default function TowerScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t.agents.refreshTeam}
+            disabled={loading}
+            accessibilityState={{ disabled: loading, busy: loading }}
             onPress={refresh}
             style={styles.sourceRow}
           >
@@ -56,6 +59,7 @@ export default function TowerScreen() {
             <Text style={styles.sourceText}>{sourceLabel} ↻</Text>
             {loading && <ActivityIndicator size="small" color="#00D4D4" style={styles.loading} />}
           </Pressable>
+          {!!error && <Text accessibilityLiveRegion="polite" style={styles.sourceText}>{error === "auth" ? copy.auth : copy.error}</Text>}
         </View>
 
         <View style={[styles.towerContainer, compact && styles.towerCompact]}>
@@ -69,13 +73,13 @@ export default function TowerScreen() {
               longPressHint={t.tower.longPressHint}
               actionLabel={t.tower.askHiggins}
               onToggle={toggleFloor}
-              onLongPress={requestThroughHiggins}
+              onLongPress={() => requestThroughHiggins(floor.departments.map(group => group.name).join(" · "))}
             />
           ))}
         </View>
         <View style={styles.legend}>
           <View style={styles.legendRow}><View style={[styles.legendDot, { backgroundColor: "#22C55E" }]} /><Text style={styles.legendText}>{t.tower.legendPublic}</Text></View>
-          {edition === "internal" && <View style={styles.legendRow}><View style={[styles.legendDot, { backgroundColor: "#EF4444" }]} /><Text style={styles.legendText}>{t.tower.legendClassified}</Text></View>}
+          {effectiveEdition === "internal" && <View style={styles.legendRow}><View style={[styles.legendDot, { backgroundColor: "#EF4444" }]} /><Text style={styles.legendText}>{t.tower.legendClassified}</Text></View>}
           <View style={styles.legendRow}><View style={styles.activeDot} /><Text style={styles.legendText}> = {t.agents.statusActive}</Text></View>
         </View>
       </ScrollView>

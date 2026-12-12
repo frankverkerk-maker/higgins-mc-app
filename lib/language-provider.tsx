@@ -45,18 +45,25 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
 
   // Herstel taalinstelling bij app-start
   useEffect(() => {
-    AsyncStorage.getItem(LANGUAGE_STORAGE_KEY).then((stored) => {
-      const lang = (stored as Language) ?? "nl";
-      setLanguageState(lang);
-      setT(getTranslations(lang));
-      setLoaded(true);
-    });
+    let active = true;
+    void (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(LANGUAGE_STORAGE_KEY);
+        const lang = stored === "de" || stored === "en" || stored === "nl" ? stored : "nl";
+        if (active) { setLanguageState(lang); setT(getTranslations(lang)); }
+      } catch {
+        // Keep the valid Dutch fallback when storage is unavailable.
+      } finally { if (active) setLoaded(true); }
+    })();
+    return () => { active = false; };
   }, []);
 
   const setLanguage = useCallback(async (lang: Language) => {
-    setLanguageState(lang);
-    setT(getTranslations(lang));
-    await AsyncStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+    const valid = lang === "de" || lang === "en" || lang === "nl" ? lang : "nl";
+    setLanguageState(valid);
+    setT(getTranslations(valid));
+    try { await AsyncStorage.setItem(LANGUAGE_STORAGE_KEY, valid); }
+    catch { /* Keep a usable session language even if persistence fails. */ }
   }, []);
 
   // Wacht tot taal geladen is om flash te voorkomen

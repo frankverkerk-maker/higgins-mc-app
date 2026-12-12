@@ -179,6 +179,21 @@ describe("durable client acceptance and lifecycle", () => {
     const second = await f.client.enqueue({ message: "fixture two" });
     expect(await f.client.advance(second.requestId)).toMatchObject({ state: "failed", failure: "provider" });
   });
+  it.each([
+    ["failed", "stopped"], ["completed", "error"], ["processing", "stopped"],
+  ])("rejects conflicting task status %s/%s without claiming completion", async (status, agentStatus) => {
+    const f = fixture([wire(receipt), wire({ ...done, status, agentStatus })]);
+    const item = await f.client.enqueue({ message: "fixture" });
+    await f.client.advance(item.requestId);
+    expect(await f.client.advance(item.requestId)).toMatchObject({ state: "blocked", failure: "protocol", taskId: "cc_fixture_task" });
+    expect(f.fetcher.mock.calls.map(call => call[1]!.method)).toEqual(["POST", "GET"]);
+  });
+  it.each(["stopped", "error"])("preserves legacy terminal task replies without status: %s", async agentStatus => {
+    const f = fixture([wire(receipt), wire({ taskId: "cc_fixture_task", agentStatus, lastMessage: "Legacy result" })]);
+    const item = await f.client.enqueue({ message: "fixture" });
+    await f.client.advance(item.requestId);
+    expect(await f.client.advance(item.requestId)).toMatchObject({ state: agentStatus === "stopped" ? "completed" : "failed" });
+  });
   it("does not replay ordinary unknown chat even when reconnect is explicit: cloud compact dispatch is not replay-first", async () => {
     const f = fixture([new TypeError("lost normal ACK")]);
     const item = await f.client.enqueue({ message: "fixture ordinary chat" });

@@ -4,6 +4,7 @@ import superjson from "superjson";
 import type { AppRouter } from "@/server/routers";
 import { getApiBaseUrl } from "@/constants/oauth";
 import * as Auth from "@/lib/_core/auth";
+import { resilientFetch } from "./resilient-fetch";
 
 /**
  * tRPC React client for type-safe API calls.
@@ -13,67 +14,6 @@ import * as Auth from "@/lib/_core/auth";
  * use the same serialization format (superjson).
  */
 export const trpc = createTRPCReact<AppRouter>();
-
-/**
- * Resilient fetch wrapper that automatically retries on transient failures.
- *
- * WHY: The dev server (and tunnel) can briefly return 502/503 or time out
- * during restarts, hibernation wake-ups, or memory pressure. Without retry,
- * a single transient blip surfaces as a hard "HTTP 502" crash in Expo Go.
- * This wrapper retries with exponential backoff so the app self-heals.
- *
- * - Retries on: network errors, 502, 503, 504, and request timeouts.
- * - Does NOT retry on: 4xx (client errors) or successful 2xx responses.
- * - Timeout: 15s per attempt to avoid hanging forever.
- */
-async function resilientFetch(
-  url: RequestInfo | URL,
-  options: RequestInit | undefined,
-  maxRetries = 3,
-): Promise<Response> {
-  const TIMEOUT_MS = 15000;
-  const RETRYABLE_STATUS = new Set([502, 503, 504]);
-
-  let lastError: unknown;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-
-    try {
-      const response = await fetch(url, {
-        ...options,
-        credentials: "include",
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      // Retry on transient server errors (gateway/unavailable/timeout)
-      if (RETRYABLE_STATUS.has(response.status) && attempt < maxRetries) {
-        const backoff = Math.min(500 * Math.pow(2, attempt), 4000);
-        await new Promise((r) => setTimeout(r, backoff));
-        continue;
-      }
-
-      return response;
-    } catch (err) {
-      clearTimeout(timeoutId);
-      lastError = err;
-
-      // Network error or timeout (AbortError) — retry with backoff
-      if (attempt < maxRetries) {
-        const backoff = Math.min(500 * Math.pow(2, attempt), 4000);
-        await new Promise((r) => setTimeout(r, backoff));
-        continue;
-      }
-    }
-  }
-
-  // All retries exhausted — throw the last error so callers can handle it
-  throw lastError instanceof Error
-    ? lastError
-    : new Error("Network request failed after retries");
-}
 
 /**
  * Creates the tRPC client with proper configuration.
@@ -86,11 +26,30 @@ export function createTRPCClient() {
         url: `${getApiBaseUrl()}/api/trpc`,
         // tRPC v11: transformer MUST be inside httpBatchLink, not at root
         transformer: superjson,
-        async headers() {
+        async headers({ opList }) {
           const token = await Auth.getSessionToken();
-          return token ? { Authorization: `Bearer ${token}` } : {};
+          // CC Bearer authenticates only this app's API, never an MC device.
+          const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+          const mcOperations = opList.filter(op => op.path.startsWith("higgins."));
+          if (mcOperations.length) {
+            const publicReads = new Set(["higgins.getBuilding", "higgins.getAgentStatus", "higgins.dailyBriefing"]);
+            const requiresSession = mcOperations.some(op => op.type !== "query" || !publicReads.has(op.path));
+            try {
+              // Load on demand: avoid a startup import cycle and keep pure fixtures
+              // independent of the native storage/runtime dependency graph.
+              const { commandSession } = await import("./command-task-runtime");
+              const session = await commandSession();
+              const deviceToken = session.headers["x-higgins-device-session"];
+              if (!deviceToken) throw new Error("MC_DEVICE_SESSION_REQUIRED");
+              headers["x-higgins-device-session"] = deviceToken;
+            } catch {
+              if (requiresSession) throw new Error("MC_DEVICE_SESSION_REQUIRED");
+              // Public directory/status/quote reads do not need an MC session.
+            }
+          }
+          return headers;
         },
-        // Resilient fetch: auto-retry transient 502/503/504 and network errors
+        // Only standalone safe reads may retry; never replay mutations or batches.
         fetch(url, options) {
           return resilientFetch(url, options);
         },

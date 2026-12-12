@@ -52,10 +52,13 @@ export function projectTower(
 ): TowerProjection {
   const byId = new Map(DEPARTMENTS.map(department => [department.id, department]));
   const byName = new Map(departments.map(department => [department.name, department]));
+  // A stale projection must not carry current tasks/status into a consumer
+  // which accidentally forgets the separate `live` presentation flag.
+  const visibleTeam: Agent[] = freshTeam ? team : team.map(({ status, currentTask, ...agent }) => agent);
   const floors: TowerFloor[] = TOWER_LEVELS.flatMap(level => {
     const meta = byId.get(level.id)!;
     if (edition === "whitelab" && meta.classified) return [];
-    const agents = team.filter(agent => agent.department === meta.name &&
+    const agents = visibleTeam.filter(agent => agent.department === meta.name &&
       (edition !== "whitelab" || !agent.isClassified));
     const activeCount = freshTeam
       ? agents.filter(agent => agent.status === "active" || agent.status === "busy").length
@@ -86,13 +89,13 @@ export function projectTower(
     : [];
   if (otherNames.length) {
     const groups: TowerDepartment[] = otherNames.map(name => {
-      const agents = team.filter(agent => agent.department === name);
+      const agents = visibleTeam.filter(agent => agent.department === name);
       return {
         id: byName.get(name)?.id ?? `external:${name}`,
         name,
         agents,
         activeCount: freshTeam ? agents.filter(agent => agent.status === "active" || agent.status === "busy").length : 0,
-        classified: false,
+        classified: !!byName.get(name)?.classified || agents.some(agent => agent.isClassified),
         head: byName.get(name)?.head,
       };
     });
@@ -102,7 +105,7 @@ export function projectTower(
       departments: groups,
       totalAgents: groups.reduce((sum, group) => sum + group.agents.length, 0),
       activeCount: groups.reduce((sum, group) => sum + group.activeCount, 0),
-      restricted: false,
+      restricted: groups.some(group => group.classified),
     });
   }
   return {

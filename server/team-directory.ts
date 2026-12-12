@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import {
   canonicalizeFeedAgents,
   teamFeedSchema,
+  teamFeedFreshness,
   whitelabVisible,
   type TeamFeed,
 } from "../lib/team-feed-mapper";
@@ -38,6 +39,8 @@ export class TeamDirectoryService {
     this.pending = (async () => {
       const response = await this.fetcher(this.url, {
         headers: { Accept: "application/json" },
+        redirect: "error",
+        credentials: "omit",
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
       if (!response.ok) throw new Error(`upstream_http_${response.status}`);
@@ -46,10 +49,29 @@ export class TeamDirectoryService {
       }
       const length = Number(response.headers.get("content-length") ?? 0);
       if (length > MAX_RESPONSE_BYTES) throw new Error("upstream_too_large");
-      const text = await response.text();
-      if (text.length > MAX_RESPONSE_BYTES) throw new Error("upstream_too_large");
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("upstream_empty_body");
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      try {
+        while (true) {
+          const part = await reader.read();
+          if (part.done) break;
+          bytes += part.value.byteLength;
+          if (bytes > MAX_RESPONSE_BYTES) throw new Error("upstream_too_large");
+          chunks.push(part.value);
+        }
+      } finally {
+        if (bytes > MAX_RESPONSE_BYTES) await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+      const body = new Uint8Array(bytes);
+      let offset = 0;
+      for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+      const text = new TextDecoder().decode(body);
       const raw: unknown = JSON.parse(text);
       const parsed = teamFeedSchema.parse(raw);
+      const freshness = teamFeedFreshness(parsed, this.clock());
       const agents = canonicalizeFeedAgents(parsed.agents).filter(
         agent => parsed.edition !== "whitelab" || whitelabVisible(agent),
       );
@@ -57,8 +79,8 @@ export class TeamDirectoryService {
         ...parsed,
         agents,
         count: agents.length,
-        source: "live",
-        fetchedAt: new Date(this.clock()).toISOString(),
+        source: freshness.source,
+        fetchedAt: freshness.fetchedAt,
         contractVersion: 2,
       };
       this.cached = result;
@@ -74,13 +96,13 @@ export class TeamDirectoryService {
   async get(): Promise<DirectoryResult> {
     const previous = this.cached;
     const age = previous ? this.clock() - new Date(previous.fetchedAt).getTime() : Infinity;
-    if (previous && age < FRESH_MS) return previous;
-    if (previous && age < STALE_MS) {
+    if (previous && age >= 0 && age < FRESH_MS) return previous;
+    if (previous && age >= 0 && age < STALE_MS) {
       // Keep the UI responsive; refresh once in the background. Stale is never
       // labelled live and it expires rather than persisting inaccurate statuses.
       if (this.clock() >= this.retryAfter) {
-        void this.refresh().catch(error => {
-          console.warn("[TeamDirectory] refresh failed:", error instanceof Error ? error.message : "unknown");
+        void this.refresh().catch(() => {
+          console.warn("[TeamDirectory] refresh failed");
         });
       }
       return { ...previous, source: "stale" };
@@ -95,9 +117,21 @@ export const teamDirectory = new TeamDirectoryService();
 export async function teamDirectoryHandler(_req: Request, res: Response) {
   res.set("Cache-Control", "no-store");
   try {
-    res.json(await teamDirectory.get());
-  } catch (error) {
-    console.error("[TeamDirectory] source unavailable:", error instanceof Error ? error.message : "unknown");
+    const directory = await teamDirectory.get();
+    // This route has no existing verified MC identity/owner contract. Therefore
+    // it is public-only, regardless of cookies, app bearer or requested edition.
+    // Never forward opaque upstream fields or current private work publicly.
+    const agents = canonicalizeFeedAgents(directory.agents).filter(whitelabVisible).map(agent => ({
+      name: agent.name, role: agent.role, department: agent.department,
+      departmentId: agent.departmentId, department_id: agent.department_id,
+      isClassified: false, is_classified: false,
+    }));
+    res.json({
+      edition: "whitelab", agents, count: agents.length,
+      source: directory.source, fetchedAt: directory.fetchedAt, contractVersion: 2,
+    });
+  } catch {
+    console.error("[TeamDirectory] source unavailable");
     res.status(503).json({ error: "team_directory_unavailable" });
   }
 }

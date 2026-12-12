@@ -108,9 +108,10 @@ export function createCommandTransport(options: {
 }) {
   const origin = options.origin ?? MC_ORIGIN;
   if (origin !== MC_ORIGIN) throw new CommandError("forbidden");
-  const request = async (procedure: "chat" | "getTaskStatus", input: unknown, owner: string) => {
+  const request = async (procedure: "chat" | "getTaskStatus", input: unknown, owner: string, ensureCurrent?: () => void) => {
     const session = await options.session();
     if (!owner || session.owner !== owner) throw new CommandError("auth");
+    ensureCurrent?.();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 25_000);
     try {
@@ -142,22 +143,30 @@ export function createCommandTransport(options: {
   };
   return {
     session: options.session,
-    async chat(input: ChatInput & { requestId: string }, owner: string): Promise<ChatResponse> {
+    async chat(input: ChatInput & { requestId: string }, owner: string, ensureCurrent?: () => void): Promise<ChatResponse> {
       if (!requestIdPattern.test(input.requestId)) throw new CommandError("protocol");
-      const parsed = chatResponseSchema.safeParse(await request("chat", input, owner));
+      const parsed = chatResponseSchema.safeParse(await request("chat", input, owner, ensureCurrent));
       if (!parsed.success) throw new CommandError("protocol");
       if (parsed.data.status === "processing" && !parsed.data.delegation) throw new CommandError("protocol");
       return parsed.data;
     },
-    async task(taskId: string, owner: string, language?: string) {
+    async task(taskId: string, owner: string, language?: string, ensureCurrent?: () => void) {
       const parsed = z.object({
         taskId: z.string(), status: z.string().optional(),
         agentStatus: z.enum(["running", "waiting", "stopped", "error"]),
         lastMessage: z.string().nullable().optional(), higginsResponse: z.string().nullable().optional(),
-      }).safeParse(await request("getTaskStatus", { taskId, language }, owner));
+      }).safeParse(await request("getTaskStatus", { taskId, language }, owner, ensureCurrent));
       if (!parsed.success || parsed.data.taskId !== taskId) throw new CommandError("protocol");
       if (parsed.data.status === "not_found") throw new CommandError("not_found");
       if (parsed.data.status === "unavailable") throw new CommandError("unavailable");
+      const { status, agentStatus } = parsed.data;
+      // Legacy MC replies omit status; when both fields exist they must agree.
+      if (status !== undefined && (
+        (status === "completed" && agentStatus !== "stopped") ||
+        (status === "failed" && agentStatus !== "error") ||
+        (status === "processing" && !["running", "waiting"].includes(agentStatus)) ||
+        !["completed", "failed", "processing"].includes(status)
+      )) throw new CommandError("protocol");
       return parsed.data;
     },
   };
@@ -173,6 +182,9 @@ export class CommandTaskClient {
   private listeners = new Set<(records: CommandRecord[]) => void>();
   private flights = new Map<string, Promise<CommandRecord>>();
   private nextId = 0;
+  private revision = 0;
+  private revokedAt = new Map<string, number>();
+  private clearing = new Map<string, number>();
   constructor(private storage: Storage, private transport: CommandTransport) {}
   subscribe(listener: (records: CommandRecord[]) => void) {
     this.listeners.add(listener);
@@ -190,7 +202,7 @@ export class CommandTaskClient {
         const raw = await this.storage.getItem(JOURNAL_KEY);
         const value = raw ? JSON.parse(raw) : [];
         if (!Array.isArray(value)) throw new CommandError("storage");
-        this.records = value;
+        this.records = value.filter(record => !this.clearing.has(record.owner));
         this.loaded = true;
       })();
       try { await this.loading; } catch { this.loading = undefined; throw new CommandError("storage"); }
@@ -203,10 +215,36 @@ export class CommandTaskClient {
     try { await this.writes; } catch { throw new CommandError("storage"); }
     this.emit();
   }
+  private assertCurrent(owner: string, started: number) {
+    if (this.clearing.has(owner) || (this.revokedAt.get(owner) ?? 0) > started) throw new CommandError("auth");
+  }
+  /** Local unlink only: outstanding cloud work is not cancelled or revoked. */
+  async clearOwner(owner: string): Promise<void> {
+    if (!owner.trim()) throw new CommandError("auth");
+    const revision = ++this.revision;
+    this.revokedAt.set(owner, revision);
+    this.clearing.set(owner, revision);
+    for (const record of this.records.filter(item => item.owner === owner)) {
+      this.flights.delete(JSON.stringify([owner, record.requestId]));
+    }
+    this.records = this.records.filter(record => record.owner !== owner);
+    this.emit();
+    try {
+      // A first load or earlier queued write may still be held. The final
+      // serialized write always follows it and contains only retained owners.
+      await this.load();
+      this.records = this.records.filter(record => record.owner !== owner);
+      await this.persist();
+    } finally {
+      if (this.clearing.get(owner) === revision) this.clearing.delete(owner);
+    }
+  }
   async enqueue(input: ChatInput, displayText = input.message, stableId?: string, expectedOwner?: string) {
+    const started = this.revision;
     await this.load();
     const { owner } = await this.transport.session();
     if (!owner || (expectedOwner !== undefined && owner !== expectedOwner)) throw new CommandError("auth");
+    this.assertCurrent(owner, started);
     const requestId = stableId ?? `native_${Date.now().toString(36)}_${(++this.nextId).toString(36)}_${Math.random().toString(36).slice(2, 14)}`;
     if (!requestIdPattern.test(requestId)) throw new CommandError("protocol");
     const existing = this.records.find(record => record.requestId === requestId && record.owner === owner);
@@ -218,21 +256,25 @@ export class CommandTaskClient {
       this.records = this.records.filter(item => item !== record);
       throw error;
     }
+    this.assertCurrent(owner, started);
     return record;
   }
   async advance(requestId: string, retryBlocked = false): Promise<CommandRecord> {
+    const started = this.revision;
     await this.load();
     const { owner } = await this.transport.session();
+    this.assertCurrent(owner, started);
     const record = this.records.find(item => item.requestId === requestId && item.owner === owner);
     if (!record) throw new CommandError("auth");
-    const key = `${owner}:${requestId}`;
+    const key = JSON.stringify([owner, requestId]);
     const flight = this.flights.get(key);
     if (flight) return flight;
-    const work = this.perform(record, retryBlocked);
+    const work = this.perform(record, retryBlocked, started);
     this.flights.set(key, work);
-    try { return await work; } finally { this.flights.delete(key); }
+    try { return await work; } finally { if (this.flights.get(key) === work) this.flights.delete(key); }
   }
-  private async perform(record: CommandRecord, retryBlocked: boolean) {
+  private async perform(record: CommandRecord, retryBlocked: boolean, started: number) {
+    this.assertCurrent(record.owner, started);
     // A persisted sending state without an in-memory flight is an orphaned POST.
     // Normalize it here, not only in resume(): direct/explicit reconnect must
     // never bypass receipt safety after a crash or lost acknowledgement.
@@ -240,6 +282,7 @@ export class CommandTaskClient {
       record.state = "blocked";
       record.failure = record.input.confirmDelegation ? "network" : "receipt_unknown";
       await this.persist();
+      this.assertCurrent(record.owner, started);
     }
     if (["completed", "failed"].includes(record.state) || (record.state === "blocked" && !retryBlocked)) return record;
     // Compact successes have no durable receipt, even after cloud prelookup.
@@ -255,7 +298,8 @@ export class CommandTaskClient {
       record.failure = undefined;
       if (record.taskId) {
         // A known receipt is ONLY polled: never submit another chat on retry/relaunch.
-        const result = await this.transport.task(record.taskId, record.owner, record.input.language);
+        const result = await this.transport.task(record.taskId, record.owner, record.input.language, () => this.assertCurrent(record.owner, started));
+        this.assertCurrent(record.owner, started);
         if (result.agentStatus === "stopped") {
           const reply = result.higginsResponse || result.lastMessage;
           if (!reply?.trim()) throw new CommandError("protocol");
@@ -269,7 +313,9 @@ export class CommandTaskClient {
       } else {
         record.state = "sending";
         await this.persist();
-        const response = await this.transport.chat({ ...record.input, requestId: record.requestId }, record.owner);
+        this.assertCurrent(record.owner, started);
+        const response = await this.transport.chat({ ...record.input, requestId: record.requestId }, record.owner, () => this.assertCurrent(record.owner, started));
+        this.assertCurrent(record.owner, started);
         record.response = response;
         record.taskId = response.delegation?.taskId;
         record.state = response.status === "processing" ? "processing"
@@ -279,7 +325,8 @@ export class CommandTaskClient {
           // Fast terminal receipts omit errorMessage; one status read can recover
           // the persisted cause, without starting execution again.
           if (record.taskId) {
-            const terminal = await this.transport.task(record.taskId, record.owner, record.input.language);
+            const terminal = await this.transport.task(record.taskId, record.owner, record.input.language, () => this.assertCurrent(record.owner, started));
+            this.assertCurrent(record.owner, started);
             if (terminal.agentStatus === "error" && terminal.lastMessage) {
               record.response = { ...response, reply: terminal.lastMessage };
               record.failure = /412|429|quota|usage.*exhaust|credit/i.test(terminal.lastMessage) ? "quota"
@@ -289,20 +336,27 @@ export class CommandTaskClient {
         }
       }
     } catch (error) {
+      this.assertCurrent(record.owner, started);
       record.state = "blocked";
       record.failure = classifyFailure(error);
     }
+    this.assertCurrent(record.owner, started);
     await this.persist();
+    this.assertCurrent(record.owner, started);
     return record;
   }
   async resume(retryBlocked = false) {
+    const started = this.revision;
     await this.load();
     const { owner } = await this.transport.session();
+    this.assertCurrent(owner, started);
     for (const record of this.records.filter(item => item.owner === owner)) {
-      if (this.flights.has(`${owner}:${record.requestId}`)) continue;
+      this.assertCurrent(owner, started);
+      if (this.flights.has(JSON.stringify([owner, record.requestId]))) continue;
       // All entry points share perform()'s orphaned-send/receipt safety gate.
       await this.advance(record.requestId, retryBlocked);
     }
+    this.assertCurrent(owner, started);
     if ((await this.transport.session()).owner !== owner) return [];
     return this.snapshot(this.records.filter(item => item.owner === owner));
   }

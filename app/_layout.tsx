@@ -92,7 +92,8 @@ export default function RootLayout() {
             staleTime: 30_000,
           },
           mutations: {
-            retry: 1,
+            // Lost acknowledgements must never replay non-idempotent actions.
+            retry: false,
           },
         },
       }),

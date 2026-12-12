@@ -71,17 +71,6 @@ export function getApiBaseUrl(): string {
 export const SESSION_TOKEN_KEY = "app_session_token";
 export const USER_INFO_KEY = "manus-runtime-user-info";
 
-const encodeState = (value: string) => {
-  if (typeof globalThis.btoa === "function") {
-    return globalThis.btoa(value);
-  }
-  const BufferImpl = (globalThis as Record<string, any>).Buffer;
-  if (BufferImpl) {
-    return BufferImpl.from(value, "utf-8").toString("base64");
-  }
-  return value;
-};
-
 /**
  * Get the redirect URI for OAuth callback.
  * - Web: uses API server callback endpoint
@@ -91,23 +80,22 @@ export const getRedirectUri = () => {
   if (ReactNative.Platform.OS === "web") {
     return `${getApiBaseUrl()}/api/oauth/callback`;
   } else {
-    return Linking.createURL("/oauth/callback", {
-      scheme: env.deepLinkScheme,
-    });
+    // Expo Go hostUri/createURL can change this into a triple-slash or exp URL.
+    // OAuth uses only the exact callback of the existing registered app scheme.
+    return `${env.deepLinkScheme}://oauth/callback`;
   }
 };
 
-export const getLoginUrl = () => {
-  const redirectUri = getRedirectUri();
-  const state = encodeState(redirectUri);
-
-  const url = new URL(`${OAUTH_PORTAL_URL}/app-auth`);
-  url.searchParams.set("appId", APP_ID);
-  url.searchParams.set("redirectUri", redirectUri);
-  url.searchParams.set("state", state);
-  url.searchParams.set("type", "signIn");
-
-  return url.toString();
+export const getLoginUrl = async (): Promise<string> => {
+  if (ReactNative.Platform.OS === "web") {
+    // Navigate instead of fetch: the server sets a host-only transaction cookie.
+    // Published CC must never inherit a stale public-preview API override.
+    if (typeof window !== "undefined" && window.location?.hostname === "higginsmc-fzaggof9.manus.space") return "/api/oauth/start";
+    const base = getApiBaseUrl();
+    return `${base}/api/oauth/start`;
+  }
+  const { beginNativeOAuth } = await import("../lib/oauth-transaction");
+  return beginNativeOAuth(getRedirectUri());
 };
 
 /**
@@ -121,7 +109,7 @@ export const getLoginUrl = () => {
  * @returns Always null, the callback is handled via deep link.
  */
 export async function startOAuthLogin(): Promise<string | null> {
-  const loginUrl = getLoginUrl();
+  const loginUrl = await getLoginUrl();
 
   if (ReactNative.Platform.OS === "web") {
     // On web, just redirect
@@ -141,7 +129,7 @@ export async function startOAuthLogin(): Promise<string | null> {
   try {
     await Linking.openURL(loginUrl);
   } catch (error) {
-    console.error("[OAuth] Failed to open login URL:", error);
+    console.error("[OAuth] Failed to open login URL");
     // 可考虑抛出错误让调用方处理
   }
 

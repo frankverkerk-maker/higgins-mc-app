@@ -471,6 +471,22 @@
 - [x] Oorzaak live uitval in echte browser vastgesteld: `Website hosting is currently offline`; preview en beide devservers HTTP 200. Geen appherbouw of SDK-upgrade op basis van deze hostingfout.
 - [x] GitHub geautoriseerd en bestaande apprepository `frankverkerk-maker/higgins-mc-app` geïdentificeerd; geen nieuwe repository of gewijzigde zichtbaarheid.
 - [x] Productie-serverbuild aanvullend geslaagd; bestaande 95 tests, TypeScript, webbuild en 8 geïsoleerde Chromium-checks blijven groen.
-- [ ] Gevalideerde bestaande bron als canonieke checkpoint opslaan en expliciete publicatie uitvoeren.
-- [ ] Live publicatie-uitkomst en werkelijk openen controleren; hosting-/accountblokkades niet als opgelost presenteren.
-- [ ] Geteste bron veilig naar de bestaande GitHub-repository sturen zonder force-push of geschiedenisverlies.
+- [x] Gevalideerde bestaande bron als canonieke checkpoint opgeslagen en op 12 december 13:58 gepubliceerd als bf09f77917d44251119475aa839a300bd07b6a6c.
+- [x] Om 14:16–14:17 de werkelijke app opnieuw geopend zonder offlinebanner; root, chat en health HTTP 200. Precieze eerdere platformoorzaak is onbewezen; geen hosting-/kosten-/accountinstelling gewijzigd.
+- [x] Dezelfde geteste bf09-bron veilig naar bestaande GitHubbranch `manus/fase-43-validated-proxy` gestuurd; onafhankelijke GitHub-main behouden.
+
+## 12 december: volledige bestaande webappintegratie
+- [x] Zeven read-only functieaudits en vijf afgebakende reparaties afgerond; bestaande app, architectuur, elf Towerniveaus en Higgins als opdrachtgateway behouden.
+- [x] Geen automatische mutationretry of lokale tweede engine; dedicated MC-deviceheader apart van CC-accountauth, private proxycalls fail-closed, oude uitvoerroute werkelijk geblokkeerd en CORS begrensd.
+- [x] Goedkeuringen vereisen expliciet matchend succes; geen bedienbare demobesluiten. Webuploads/-dialogen, ownergebonden documenten en late chat-/mediaresultaten hersteld.
+- [x] Echte logout-/opslagraces bewezen en gerepareerd: eigenaarbuffer, transport vóór POST, gedeelde geschiedenis-/documentwachtrij en onmiddellijke authgeneratieinvalidatie.
+- [x] Gewone CC-sessies vereisen echte expiratie en exact eigen project; geen appcookie als MC-devicesessie.
+- [x] Echte mobiele RN-webcontrole: zes hoofdroutes op vijf formaten, 30 route/formaatgevallen zonder kleine gemeten bedieningszones, overflow of paginafouten; uitsluitend synthetische APIfixtures.
+- [x] Persoonlijke MC-login door de enige coördinatietaak werkelijk bevestigd; normale auth.me 200. Owner-only pairingbeheer geeft nog 403; geen CC-devicesessie/return als geslaagd opgegeven.
+- [x] Gewone CC-OAuthtransactiebinding afgerond: eenmalige client-/browsergebonden nonce, vaste callbackorigin, native POST/verifier, echte accountbevestiging en logoutguards; geen parallelle MC-passkeybrug.
+- [x] Eindbron ongewijzigd tijdens twee volledige veilige runs: elk 35 bestanden en 526 PASS, 0 FAIL/SKIP/TODO; TypeScript en beide builds exit 0. Bewijs `/tmp/higgins-integration-final-1504`; bron-SHA256 `7d0f8eb83bf3a2da55922faf0ab6601af9b336e58b684f1576eda44335f2f75b`.
+- [x] Afzonderlijk browserbewijs: 30 hoofdroutetests, 10 reduced-motiongevallen en 8 chatcontractcontroles; geen echte externe serviceacties. Geen fysieke iPhone/Safari/native- of provideracceptatie.
+- [x] Definitieve geteste reparaties als normale canonieke checkpoint opslaan en bestaande GitHub-samenwerkingsbranch zonder force bijwerken; exacte ontvangstbewijzen en SHA staan in het integratie-eindrapport.
+- [ ] Nieuwe webpublicatie van deze reparatiefase afzonderlijk afhandelen; een checkpoint is geen live publicatie.
+- MC-coördinatie wacht op Franks ene beveiligingsbevestiging voor het aanwijzen van zijn werkelijk geverifieerde account als pairing-owner. Geen nieuwe login of technische configuratie door Frank nodig; automatische CC-return/devicesessie blijft nog open.
+- Dependencykwetsbaarheidsscan eindigde zonder resultaat op timeout (exit 124); niet als kwetsbaarheidsvrij afgetekend. Onzekere approvalstatus over volledige herstart en documentspecifieke delegatiebinding blijven open.

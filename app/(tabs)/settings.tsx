@@ -16,6 +16,15 @@ import type { AudioPlayer } from "expo-audio";
 import * as FileSystem from "expo-file-system/legacy";
 import { VoiceWaveform } from "@/components/voice-waveform";
 import * as DocumentPicker from "expo-document-picker";
+import * as SecureStore from "expo-secure-store";
+import { useQueryClient } from "@tanstack/react-query";
+import { useAuth } from "@/hooks/use-auth";
+import * as Auth from "@/lib/_core/auth";
+import { commandSession, commandTasks } from "@/lib/command-task-runtime";
+import { MC_DEVICE_SESSION_KEY } from "@/lib/mc-device-session";
+import { cleanupLocalSession, ownerVoiceCloneKey } from "@/lib/local-session-cleanup";
+import { runOwnerStorageOperation } from "@/lib/owner-storage-queue";
+import { readPickedFileBase64 } from "@/lib/picked-file";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 const C = {
@@ -39,14 +48,23 @@ const FONT_BOLD = Platform.OS === "ios" ? "Avenir-Heavy" : undefined;
 
 function haptic(style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light) {
   if (Platform.OS !== "web") {
-    try { Haptics.impactAsync(style); } catch (_) {}
+    void AsyncStorage.getItem(SETTINGS_HAPTIC_KEY).then(value => value === "false" ? undefined : Haptics.impactAsync(style)).catch(() => {});
   }
 }
 
 function hapticNotification(type: Haptics.NotificationFeedbackType) {
   if (Platform.OS !== "web") {
-    try { Haptics.notificationAsync(type); } catch (_) {}
+    void AsyncStorage.getItem(SETTINGS_HAPTIC_KEY).then(value => value === "false" ? undefined : Haptics.notificationAsync(type)).catch(() => {});
   }
+}
+
+function SettingsToggle({ value, label, onChange }: { value: boolean; label: string; onChange: () => void }) {
+  if (Platform.OS !== "web") return <Switch accessibilityLabel={label} value={value} onValueChange={onChange} trackColor={{ true: C.cyan, false: C.border }} thumbColor={value ? "#0A0C0E" : "#E8EDF2"} />;
+  return <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{ checked: value }} onPress={onChange} style={{ minWidth: 48, minHeight: 44, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+    <View style={{ width: 40, height: 20, borderRadius: 10, backgroundColor: value ? C.cyan : C.border, justifyContent: "center", paddingHorizontal: 2 }}>
+      <View style={{ width: 16, height: 16, borderRadius: 8, backgroundColor: value ? "#0A0C0E" : "#E8EDF2", alignSelf: value ? "flex-end" : "flex-start" }} />
+    </View>
+  </Pressable>;
 }
 
 const LOCATION_KEY = "@higgins_weather_location";
@@ -71,6 +89,18 @@ const VOICE_PREVIEW_AGENTS = [
 export default function SettingsScreen() {
   const { t, language, setLanguage } = useLanguage();
   const router = useRouter();
+  const account = useAuth();
+  const queryClient = useQueryClient();
+  const [localName, setLocalName] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [logoutConfirm, setLogoutConfirm] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const logoutPending = useRef(false);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
+  const mounted = useRef(true);
+  const previewGeneration = useRef(0);
+  const previewPending = useRef(false);
+  const localText = (nl: string, de: string, en: string) => language === "de" ? de : language === "en" ? en : nl;
   const [notifications, setNotifications] = useState(true);
   const [briefingEnabled, setBriefingEnabled] = useState(true);
   const [hapticEnabled, setHapticEnabled] = useState(true);
@@ -89,62 +119,64 @@ export default function SettingsScreen() {
   const [feedStatus, setFeedStatus] = useState<"unknown" | "connected" | "fallback" | "empty">("empty");
 
   useEffect(() => {
-    AsyncStorage.getItem(LOCATION_KEY).then((val) => {
-      if (val) setLocationInput(val);
-    });
-    AsyncStorage.getItem(MC_TEAM_FEED_URL_KEY).then((val) => {
-      if (val) { setFeedInput(val); setFeedStatus("unknown"); }
-    });
-    // Load persisted toggle settings
-    AsyncStorage.getItem(SETTINGS_NOTIFICATIONS_KEY).then((val) => {
-      if (val !== null) setNotifications(val === "true");
-    });
-    AsyncStorage.getItem(SETTINGS_BRIEFING_KEY).then((val) => {
-      if (val !== null) setBriefingEnabled(val === "true");
-    });
-    AsyncStorage.getItem(SETTINGS_HAPTIC_KEY).then((val) => {
-      if (val !== null) setHapticEnabled(val === "true");
-    });
-    AsyncStorage.getItem(SETTINGS_VOICE_AUTOPLAY_KEY).then((val) => {
-      if (val !== null) setVoiceAutoPlay(val === "true");
-    });
-  }, []);
-
-  // Cleanup voice preview on unmount
-  useEffect(() => {
-    return () => {
-      if (previewPlayerRef.current) {
-        try { previewPlayerRef.current.remove(); } catch (_) {}
-        previewPlayerRef.current = null;
-      }
+    mounted.current = true;
+    const read = (key: string, apply: (value: string) => void) => {
+      void AsyncStorage.getItem(key).then(value => {
+        if (mounted.current && value !== null) apply(value);
+      }).catch(() => {
+        if (mounted.current) setNotice(localText("Lokale instellingen konden niet worden geladen.", "Lokale Einstellungen konnten nicht geladen werden.", "Local settings could not be loaded."));
+      });
     };
+    read(USER_NAME_KEY, setLocalName);
+    read(LOCATION_KEY, setLocationInput);
+    read(MC_TEAM_FEED_URL_KEY, value => { setFeedInput(value); setFeedStatus("unknown"); });
+    read(SETTINGS_NOTIFICATIONS_KEY, value => setNotifications(value === "true"));
+    read(SETTINGS_BRIEFING_KEY, value => setBriefingEnabled(value === "true"));
+    read(SETTINGS_HAPTIC_KEY, value => setHapticEnabled(value === "true"));
+    read(SETTINGS_VOICE_AUTOPLAY_KEY, value => setVoiceAutoPlay(value === "true"));
+    const stop = () => {
+      ++previewGeneration.current;
+      previewPending.current = false;
+      const player = previewPlayerRef.current;
+      previewPlayerRef.current = null;
+      if (player) { try { player.remove(); } catch { /* device cleanup only */ } }
+    };
+    const unsubscribe = Auth.subscribeAuthChanges(() => {
+      stop();
+      if (mounted.current) { setPreviewLoading(null); setPreviewPlaying(null); setSessionEpoch(value => value + 1); }
+    });
+    return () => { mounted.current = false; unsubscribe(); stop(); };
   }, []);
 
   const playVoicePreview = useCallback(async (agentName: string) => {
-    // If already playing this agent, stop
-    if (previewPlaying === agentName) {
-      if (previewPlayerRef.current) {
-        try { previewPlayerRef.current.remove(); } catch (_) {}
-        previewPlayerRef.current = null;
-      }
+    if (logoutPending.current) return;
+    if (previewPlaying === agentName || previewLoading === agentName) {
+      ++previewGeneration.current;
+      previewPending.current = false;
+      const player = previewPlayerRef.current;
+      previewPlayerRef.current = null;
+      if (player) { try { player.remove(); } catch {} }
       setPreviewPlaying(null);
+      setPreviewLoading(null);
       return;
     }
-
-    // Stop any current preview
-    if (previewPlayerRef.current) {
-      try { previewPlayerRef.current.remove(); } catch (_) {}
-      previewPlayerRef.current = null;
-    }
+    if (previewPending.current) return;
+    previewPending.current = true;
+    const id = ++previewGeneration.current;
+    const authGeneration = Auth.getAuthGeneration();
+    const current = () => mounted.current && id === previewGeneration.current && authGeneration === Auth.getAuthGeneration() && !logoutPending.current;
+    const old = previewPlayerRef.current;
+    previewPlayerRef.current = null;
+    if (old) { try { old.remove(); } catch {} }
     setPreviewPlaying(null);
-
-    haptic(Haptics.ImpactFeedbackStyle.Light);
     setPreviewLoading(agentName);
-
     try {
-      // Set audio mode for iOS silent switch
+      // Local record is only used to require the existing device-session path;
+      // authoritative personal authorization stays with the existing MC server.
+      await commandSession();
+      if (!current()) return;
       await setAudioModeAsync({ playsInSilentMode: true });
-
+      if (!current()) return;
       const sampleTexts: Record<string, string> = {
         Higgins: "Good afternoon, sir. I am Higgins, your Chief of Staff. How may I be of service today?",
         Nathalie: "Goedemiddag. Ik ben Nathalie, uw persoonlijke manager. Wat kan ik voor u betekenen?",
@@ -154,147 +186,158 @@ export default function SettingsScreen() {
         Victoria: "The quarterly sales figures are in. Revenue is up twelve percent year over year.",
         Morgan: "Your portfolio allocation has been rebalanced according to the latest risk parameters.",
       };
-
-      const text = sampleTexts[agentName] || `Hello, I am ${agentName}. This is my voice.`;
-      const result = await speakMutation.mutateAsync({ text, agentName });
-
-      if (!result.success || !result.audioBase64) {
-        setPreviewLoading(null);
-        return;
-      }
-
-      let audioSource: string;
+      const result = await speakMutation.mutateAsync({ text: sampleTexts[agentName] || `Hello, I am ${agentName}. This is my voice.`, agentName });
+      if (!current()) return;
+      if (!result.success || !result.audioBase64) throw new Error("PREVIEW_NOT_CONFIRMED");
+      let source: string;
       if (Platform.OS !== "web" && FileSystem.cacheDirectory) {
-        const tempPath = `${FileSystem.cacheDirectory}preview_${agentName}.mp3`;
-        await FileSystem.writeAsStringAsync(tempPath, result.audioBase64, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-        audioSource = tempPath;
-      } else {
-        audioSource = `data:audio/mpeg;base64,${result.audioBase64}`;
-      }
-
-      const player = createAudioPlayer(audioSource);
+        source = `${FileSystem.cacheDirectory}preview_${agentName}.mp3`;
+        await FileSystem.writeAsStringAsync(source, result.audioBase64, { encoding: FileSystem.EncodingType.Base64 });
+      } else source = `data:audio/mpeg;base64,${result.audioBase64}`;
+      if (!current()) return;
+      const player = createAudioPlayer(source);
       previewPlayerRef.current = player;
-      setPreviewLoading(null);
       setPreviewPlaying(agentName);
-
-      player.addListener("playbackStatusUpdate", (status) => {
+      player.addListener("playbackStatusUpdate", status => {
         if (status.didJustFinish) {
-          setPreviewPlaying(null);
-          try { player.remove(); } catch (_) {}
-          previewPlayerRef.current = null;
+          try { player.remove(); } catch {}
+          if (previewPlayerRef.current === player) {
+            previewPlayerRef.current = null;
+            if (current()) setPreviewPlaying(null);
+          }
         }
       });
-
       player.play();
-    } catch (_) {
-      setPreviewLoading(null);
-      setPreviewPlaying(null);
+    } catch {
+      if (current()) {
+        setPreviewPlaying(null);
+        setNotice(localText("Stemvoorbeeld niet bevestigd. MC-aanmelding of providercontrole nodig; ontvangst kan onbekend zijn. Niet automatisch herhaald.", "Stimmprobe nicht bestätigt. MC-Anmeldung oder Anbieterprüfung erforderlich; Empfang möglicherweise unbekannt. Nicht automatisch wiederholt.", "Voice preview not confirmed. MC sign-in or provider check required; receipt may be unknown. Not automatically retried."));
+      }
+    } finally {
+      if (current()) { previewPending.current = false; setPreviewLoading(null); }
     }
-  }, [previewPlaying, speakMutation]);
+  }, [previewPlaying, previewLoading, speakMutation, language]);
 
+  const feedPending = useRef(false);
+  const locationPending = useRef(false);
+  const locationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (locationTimer.current) clearTimeout(locationTimer.current); }, []);
   const saveFeedUrl = async () => {
+    if (feedPending.current || logoutPending.current) return;
+    const generation = Auth.getAuthGeneration();
     const url = feedInput.trim();
+    feedPending.current = true;
     setFeedSaving(true);
     try {
-      await AsyncStorage.setItem(MC_TEAM_FEED_URL_KEY, url);
-      if (!url) { setFeedStatus("empty"); setFeedSaving(false); return; }
-      // Test de feed direct
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      try {
-        const res = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
-        const data = await res.json().catch(() => null);
-        setFeedStatus(res.ok && data && Array.isArray(data.agents) ? "connected" : "fallback");
-      } catch (_) {
-        setFeedStatus("fallback");
-      } finally {
-        clearTimeout(timer);
+      if (url) {
+        const parsed = new URL(url);
+        const nativePrivateHttp = Platform.OS !== "web" && parsed.protocol === "http:" && /^(localhost|127\.|10\.|192\.168\.|100\.)/.test(parsed.hostname);
+        if ((parsed.protocol !== "https:" && !nativePrivateHttp) || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== "/api/app/team-feed") throw new Error("FEED_URL_INVALID");
       }
-      haptic(Haptics.ImpactFeedbackStyle.Medium);
-    } catch (_) {
-      Alert.alert("Fout", "Kon feed-URL niet opslaan.");
-    }
-    setFeedSaving(false);
+      await AsyncStorage.setItem(MC_TEAM_FEED_URL_KEY, url);
+      if (mounted.current && generation === Auth.getAuthGeneration()) {
+        // Saving a URL is not a health check. Do not issue arbitrary GETs whose
+        // side effects/contract have not been established. The feed consumer
+        // validates the real response with its existing shared schema.
+        setFeedStatus(url ? "unknown" : "empty");
+        setNotice(localText("Feedvoorkeur opgeslagen; bereikbaarheid niet getest.", "Feed-Einstellung gespeichert; Erreichbarkeit nicht geprüft.", "Feed preference saved; reachability not checked."));
+      }
+    } catch {
+      if (mounted.current && generation === Auth.getAuthGeneration()) setNotice(localText("Feed-URL niet opgeslagen. Gebruik het bestaande /api/app/team-feed-adres; op web is HTTPS vereist.", "Feed-URL nicht gespeichert. Bestehende /api/app/team-feed-Adresse verwenden; Web erfordert HTTPS.", "Feed URL not saved. Use the existing /api/app/team-feed address; HTTPS is required on web."));
+    } finally { feedPending.current = false; if (mounted.current) setFeedSaving(false); }
   };
 
   const saveLocation = async () => {
-    if (!locationInput.trim()) return;
+    if (!locationInput.trim() || locationPending.current || logoutPending.current) return;
+    locationPending.current = true;
     setLocationSaving(true);
+    const generation = Auth.getAuthGeneration();
+    const current = () => mounted.current && generation === Auth.getAuthGeneration() && !logoutPending.current;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const query = encodeURIComponent(locationInput.trim());
-      const res = await fetch(
-        `https://geocoding-api.open-meteo.com/v1/search?name=${query}&count=1&language=${language}&format=json`
-      );
+      const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${query}&count=1&language=${language}&format=json`, { signal: controller.signal });
+      if (!res.ok) throw new Error("GEOCODER_UNAVAILABLE");
       const data = await res.json();
-      if (!data.results || data.results.length === 0) {
-        Alert.alert("Locatie niet gevonden", `"${locationInput}" kon niet worden gevonden.`);
-        setLocationSaving(false);
-        return;
-      }
-      const r = data.results[0];
-      const locName = `${r.name}, ${r.country_code?.toUpperCase() ?? r.country ?? ""}`;
+      const r = data?.results?.[0];
+      if (!r || typeof r.name !== "string" || !Number.isFinite(r.latitude) || !Number.isFinite(r.longitude) || Math.abs(r.latitude) > 90 || Math.abs(r.longitude) > 180) throw new Error("GEOCODER_INVALID_RESULT");
+      if (!current()) return;
+      const country = typeof r.country_code === "string" ? r.country_code.toUpperCase() : typeof r.country === "string" ? r.country : "";
+      const locName = `${r.name}, ${country}`;
       const coords = { lat: r.latitude, lon: r.longitude, name: locName };
-      await AsyncStorage.setItem(LOCATION_KEY, locName);
-      await AsyncStorage.setItem("@higgins_weather_coords", JSON.stringify(coords));
+      await AsyncStorage.multiSet([[LOCATION_KEY, locName], ["@higgins_weather_coords", JSON.stringify(coords)]]);
+      if (!current()) return;
       setLocationInput(locName);
       setLocationSaved(true);
-      setTimeout(() => setLocationSaved(false), 2500);
+      if (locationTimer.current) clearTimeout(locationTimer.current);
+      locationTimer.current = setTimeout(() => { if (current()) setLocationSaved(false); }, 2500);
       haptic(Haptics.ImpactFeedbackStyle.Medium);
-    } catch (_) {
-      Alert.alert("Fout", "Kon locatie niet opslaan.");
+    } catch {
+      if (current()) setNotice(localText("Locatie niet bevestigd of niet opgeslagen.", "Ort nicht bestätigt oder nicht gespeichert.", "Location not confirmed or not saved."));
+    } finally { clearTimeout(timer); locationPending.current = false; if (mounted.current) setLocationSaving(false); }
+  };
+
+  const togglePending = useRef(new Set<string>());
+  const handleToggle = async (setter: (value: boolean) => void, value: boolean, storageKey: string) => {
+    if (togglePending.current.has(storageKey) || logoutPending.current) return;
+    togglePending.current.add(storageKey);
+    try {
+      await AsyncStorage.setItem(storageKey, String(!value));
+      if (!logoutPending.current && mounted.current) setter(!value);
+    } catch {
+      setNotice(localText("Voorkeur niet opgeslagen.", "Einstellung nicht gespeichert.", "Preference not saved."));
+    } finally { togglePending.current.delete(storageKey); }
+  };
+
+  const confirmLogout = async () => {
+    if (logoutPending.current) return;
+    logoutPending.current = true;
+    setLoggingOut(true);
+    setLogoutConfirm(false);
+    Auth.invalidateAuthState();
+    // Capture only the currently valid local partition, never infer an owner
+    // from display-name, cached app user, Admin role or a fabricated identity.
+    let owner: string | null = null;
+    try { owner = (await commandSession()).owner; } catch { /* Preserve unknown owners. */ }
+    try {
+      await queryClient.cancelQueries();
+      queryClient.clear();
+      const results = await Promise.allSettled([
+        account.logout(),
+        cleanupLocalSession({
+          owner,
+          storage: AsyncStorage,
+          removeDeviceSession: async () => {
+            if (Platform.OS === "web") {
+              if (typeof window !== "undefined") window.sessionStorage.removeItem(MC_DEVICE_SESSION_KEY);
+            } else await SecureStore.deleteItemAsync(MC_DEVICE_SESSION_KEY);
+          },
+          clearOwnerRequests: async activeOwner => {
+            // The command owner implements this on the existing client so late
+            // persist operations cannot resurrect a removed owner's outbox.
+            const client = commandTasks as typeof commandTasks & { clearOwner?: (owner: string) => Promise<void> };
+            if (!client.clearOwner) throw new Error("OWNER_OUTBOX_CLEANUP_UNAVAILABLE");
+            await client.clearOwner(activeOwner);
+          },
+        }),
+      ]);
+      if (results.some(result => result.status === "rejected")) throw new Error("LOCAL_LOGOUT_INCOMPLETE");
+      const authResult = results[0];
+      if (authResult.status === "fulfilled" && authResult.value && !authResult.value.serverEnded && Platform.OS === "web") {
+        setNotice(localText("Lokale toegang verwijderd. De servercookie kon niet worden beëindigd; afmelding is nog niet volledig bevestigd.", "Lokaler Zugriff entfernt. Server-Cookie konnte nicht beendet werden; Abmeldung noch nicht vollständig bestätigt.", "Local access removed. The server cookie could not be ended; logout is not fully confirmed."));
+        return;
+      }
+      router.replace("/onboarding");
+    } catch {
+      setNotice(localText("Lokale afmelding niet volledig bevestigd. Sommige gegevens konden niet worden verwijderd. Cloudtaken kunnen doorlopen.", "Lokale Abmeldung nicht vollständig bestätigt. Einige Daten konnten nicht entfernt werden. Cloud-Aufgaben können weiterlaufen.", "Local logout not fully confirmed. Some data could not be removed. Cloud tasks may continue."));
+    } finally {
+      logoutPending.current = false;
+      if (mounted.current) setLoggingOut(false);
     }
-    setLocationSaving(false);
   };
 
-  const handleToggle = (setter: (v: boolean) => void, value: boolean, storageKey: string) => {
-    haptic(Haptics.ImpactFeedbackStyle.Medium);
-    const newValue = !value;
-    setter(newValue);
-    AsyncStorage.setItem(storageKey, String(newValue)).catch(() => {});
-  };
-
-  const handleLogout = () => {
-    const title = language === "de" ? "Abmelden" : language === "en" ? "Log out" : "Uitloggen";
-    const message = language === "de"
-      ? "Möchten Sie sich wirklich abmelden? Alle lokalen Daten werden gelöscht."
-      : language === "en"
-      ? "Are you sure you want to log out? All local data will be cleared."
-      : "Weet je zeker dat je wilt uitloggen? Alle lokale gegevens worden gewist.";
-    const cancel = language === "de" ? "Abbrechen" : language === "en" ? "Cancel" : "Annuleren";
-    const confirm = language === "de" ? "Abmelden" : language === "en" ? "Log out" : "Uitloggen";
-
-    Alert.alert(title, message, [
-      { text: cancel, style: "cancel" },
-      {
-        text: confirm,
-        style: "destructive",
-        onPress: async () => {
-          hapticNotification(Haptics.NotificationFeedbackType.Warning);
-          try {
-            // Clear all user data
-            await AsyncStorage.multiRemove([
-              USER_NAME_KEY,
-              "higgins_chat_history_v2",
-              "@higgins_docs_library",
-              LOCATION_KEY,
-              "@higgins_weather_coords",
-              MC_TEAM_FEED_URL_KEY,
-              SETTINGS_NOTIFICATIONS_KEY,
-              SETTINGS_BRIEFING_KEY,
-              SETTINGS_HAPTIC_KEY,
-              SETTINGS_VOICE_AUTOPLAY_KEY,
-            ]);
-            // Navigate to onboarding
-            router.replace("/onboarding");
-          } catch (_) {
-            Alert.alert("Fout", "Uitloggen mislukt. Probeer opnieuw.");
-          }
-        },
-      },
-    ]);
-  };
+  const handleLogout = () => { if (!logoutPending.current) setLogoutConfirm(true); };
 
   return (
     <ScreenContainer containerClassName="bg-background">
@@ -318,17 +361,21 @@ export default function SettingsScreen() {
           onPress={() => haptic(Haptics.ImpactFeedbackStyle.Light)}
         >
           <View style={s.profileAvatar}>
-            <Text style={s.profileAvatarText}>CD</Text>
+            <Text style={s.profileAvatarText}>{(account.user?.name || localName || "?").slice(0, 2).toUpperCase()}</Text>
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={s.profileName}>Carpe Diem GmbH</Text>
-            <Text style={s.profileEmail}>admin@carpediem.com</Text>
+            <Text style={s.profileName}>{account.user?.name || localName || localText("Niet aangemeld", "Nicht angemeldet", "Not signed in")}</Text>
+            <Text style={s.profileEmail}>{account.user?.email || localText("Lokale naam is geen account- of MC-aanmelding", "Lokaler Name ist keine Konto- oder MC-Anmeldung", "A local name is not account or MC sign-in")}</Text>
           </View>
           <View style={s.profileBadge}>
-            <Text style={s.profileBadgeText}>Admin</Text>
+            <Text style={s.profileBadgeText}>{account.user ? localText("Appaccount", "App-Konto", "App account") : localText("Lokaal", "Lokal", "Local")}</Text>
           </View>
         </Pressable>
 
+        <View style={s.section}>
+          <Text style={s.rowSub}>{localText("Persoonlijke MC-aanmelding is nog een aparte gate. De bestaande passkey-terugkeer naar Command Center is niet aangetoond.", "Persönliche MC-Anmeldung bleibt eine separate Voraussetzung. Passkey-Rückkehr zu Command Center ist nicht nachgewiesen.", "Personal MC sign-in remains a separate gate. The passkey return to Command Center has not been verified.")}</Text>
+          {notice && <Text accessibilityRole="alert" style={[s.rowSub, { color: C.red, marginTop: 10 }]}>{notice}</Text>}
+        </View>
         {/* ── Taal ── */}
         <View style={s.section}>
           <Text style={s.sectionTitle}>{t.settings.language.toUpperCase()}</Text>
@@ -363,14 +410,14 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: "rgba(0,212,212,0.12)" }]}>
                   <Text style={{ fontSize: 14 }}>📍</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>Stad voor weersvoorspelling</Text>
                   <Text style={s.rowSub}>Typ een stad en sla op</Text>
                 </View>
               </View>
               <View style={{ flexDirection: "row", gap: 10, width: "100%" }}>
                 <TextInput
-                  style={[s.locationInput, { flex: 1 }]}
+                  style={[s.locationInput, { flex: 1, minWidth: 0, flexShrink: 1 }]}
                   value={locationInput}
                   onChangeText={setLocationInput}
                   placeholder="Bijv. Baden-Baden, DE"
@@ -414,14 +461,14 @@ export default function SettingsScreen() {
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={s.rowLabel}>{t.settings.mcFeedUrl}</Text>
-                  <Text style={s.rowSub}>{t.settings.mcFeedUrlDesc}</Text>
+                  <Text style={s.rowSub}>{localText("Bestaand /api/app/team-feed-adres. Opslaan is geen verbindingstest; HTTPS op web.", "Bestehende /api/app/team-feed-Adresse. Speichern ist kein Verbindungstest; HTTPS im Web.", "Existing /api/app/team-feed address. Saving is not a connection test; HTTPS on web.")}</Text>
                 </View>
               </View>
               <View style={{ flexDirection: "row", gap: 10, width: "100%" }}>
                 <TextInput
-                  style={[s.locationInput, { flex: 1 }]}
+                  style={[s.locationInput, { flex: 1, minWidth: 0, flexShrink: 1 }]}
                   value={feedInput}
-                  onChangeText={setFeedInput}
+                  onChangeText={value => { setFeedInput(value); setFeedStatus("unknown"); }}
                   placeholder={t.settings.mcFeedUrlPlaceholder}
                   placeholderTextColor={C.muted}
                   returnKeyType="done"
@@ -449,7 +496,7 @@ export default function SettingsScreen() {
                     ? t.settings.mcFeedConnected
                     : feedStatus === "fallback"
                       ? t.settings.mcFeedFallback
-                      : t.settings.mcFeedEmpty}
+                      : localText("Bereikbaarheid niet getest", "Erreichbarkeit nicht geprüft", "Reachability not checked")}
                 </Text>
               </View>
             </View>
@@ -463,14 +510,14 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: C.cyanDim }]}>
                   <Text style={{ fontSize: 14 }}>☁️</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>Mission Control</Text>
                   <Text style={s.rowSub}>Manus API · Cloud</Text>
                 </View>
               </View>
               <View style={s.connectedBadge}>
-                <View style={[s.statusDot, { backgroundColor: C.green }]} />
-                <Text style={[s.statusText, { color: C.green }]}>{t.common.online}</Text>
+                <View style={[s.statusDot, { backgroundColor: C.muted }]} />
+                <Text style={[s.statusText, { color: C.muted }]}>{localText("Niet getest", "Nicht geprüft", "Not checked")}</Text>
               </View>
             </Pressable>
 
@@ -483,14 +530,14 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: "rgba(167,139,250,0.12)" }]}>
                   <Text style={{ fontSize: 14 }}>🖥️</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>Hermes Agent</Text>
                   <Text style={s.rowSub}>Mac Mini · Tailscale</Text>
                 </View>
               </View>
               <View style={s.connectedBadge}>
-                <View style={[s.statusDot, { backgroundColor: C.green }]} />
-                <Text style={[s.statusText, { color: C.green }]}>{t.common.online}</Text>
+                <View style={[s.statusDot, { backgroundColor: C.muted }]} />
+                <Text style={[s.statusText, { color: C.muted }]}>{localText("Niet getest", "Nicht geprüft", "Not checked")}</Text>
               </View>
             </Pressable>
 
@@ -503,7 +550,7 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: "rgba(245,166,35,0.12)" }]}>
                   <Text style={{ fontSize: 14 }}>💬</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>Slack</Text>
                   <Text style={s.rowSub}>Workspace integratie</Text>
                 </View>
@@ -526,17 +573,12 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: C.cyanDim }]}>
                   <Text style={{ fontSize: 14 }}>🔔</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>{t.settings.notifications}</Text>
-                  <Text style={s.rowSub}>{t.settings.notificationsDesc}</Text>
+                  <Text style={s.rowSub}>{localText("Lokale voorkeur; geen bevestigde serveruitschrijving.", "Lokale Einstellung; keine bestätigte Server-Abmeldung.", "Local preference; no confirmed server unregistration.")}</Text>
                 </View>
               </View>
-              <Switch
-                value={notifications}
-                onValueChange={() => handleToggle(setNotifications, notifications, SETTINGS_NOTIFICATIONS_KEY)}
-                trackColor={{ true: C.cyan, false: C.border }}
-                thumbColor={notifications ? "#0A0C0E" : "#E8EDF2"}
-              />
+              <SettingsToggle value={notifications} label={t.settings.notifications} onChange={() => handleToggle(setNotifications, notifications, SETTINGS_NOTIFICATIONS_KEY)} />
             </View>
 
             {/* Ochtend Briefing */}
@@ -545,17 +587,12 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: "rgba(0,212,160,0.12)" }]}>
                   <Text style={{ fontSize: 14 }}>🌅</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>{t.settings.morningBriefing}</Text>
-                  <Text style={s.rowSub}>{t.settings.morningBriefingDesc}</Text>
+                  <Text style={s.rowSub}>{localText("Lokale voorkeur; wijzigt geen cloudschedule.", "Lokale Einstellung; ändert keinen Cloud-Zeitplan.", "Local preference; does not change a cloud schedule.")}</Text>
                 </View>
               </View>
-              <Switch
-                value={briefingEnabled}
-                onValueChange={() => handleToggle(setBriefingEnabled, briefingEnabled, SETTINGS_BRIEFING_KEY)}
-                trackColor={{ true: C.cyan, false: C.border }}
-                thumbColor={briefingEnabled ? "#0A0C0E" : "#E8EDF2"}
-              />
+              <SettingsToggle value={briefingEnabled} label={t.settings.morningBriefing} onChange={() => handleToggle(setBriefingEnabled, briefingEnabled, SETTINGS_BRIEFING_KEY)} />
             </View>
 
             {/* Haptische feedback */}
@@ -564,17 +601,12 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: "rgba(167,139,250,0.12)" }]}>
                   <Text style={{ fontSize: 14 }}>📳</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>{t.settings.hapticFeedback}</Text>
-                  <Text style={s.rowSub}>{t.settings.hapticFeedbackDesc}</Text>
+                  <Text style={s.rowSub}>{localText("Haptiek binnen dit instellingenscherm.", "Haptik in diesem Einstellungsbildschirm.", "Haptics within this settings screen.")}</Text>
                 </View>
               </View>
-              <Switch
-                value={hapticEnabled}
-                onValueChange={() => handleToggle(setHapticEnabled, hapticEnabled, SETTINGS_HAPTIC_KEY)}
-                trackColor={{ true: C.cyan, false: C.border }}
-                thumbColor={hapticEnabled ? "#0A0C0E" : "#E8EDF2"}
-              />
+              <SettingsToggle value={hapticEnabled} label={t.settings.hapticFeedback} onChange={() => handleToggle(setHapticEnabled, hapticEnabled, SETTINGS_HAPTIC_KEY)} />
             </View>
 
             {/* Voice Auto-Play */}
@@ -583,17 +615,12 @@ export default function SettingsScreen() {
                 <View style={[s.rowIcon, { backgroundColor: "rgba(0,212,212,0.12)" }]}>
                   <Text style={{ fontSize: 14 }}>🔊</Text>
                 </View>
-                <View>
+                <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={s.rowLabel}>{t.settings.voiceAutoPlay}</Text>
                   <Text style={s.rowSub}>{t.settings.voiceAutoPlayDesc}</Text>
                 </View>
               </View>
-              <Switch
-                value={voiceAutoPlay}
-                onValueChange={() => handleToggle(setVoiceAutoPlay, voiceAutoPlay, SETTINGS_VOICE_AUTOPLAY_KEY)}
-                trackColor={{ true: C.cyan, false: C.border }}
-                thumbColor={voiceAutoPlay ? "#0A0C0E" : "#E8EDF2"}
-              />
+              <SettingsToggle value={voiceAutoPlay} label={t.settings.voiceAutoPlay} onChange={() => handleToggle(setVoiceAutoPlay, voiceAutoPlay, SETTINGS_VOICE_AUTOPLAY_KEY)} />
             </View>
           </View>
         </View>
@@ -641,7 +668,7 @@ export default function SettingsScreen() {
         </View>
 
         {/* ── Stem Klonen ── */}
-        <VoiceCloneSection t={t} language={language} />
+        <VoiceCloneSection key={sessionEpoch} t={t} language={language} />
 
         {/* ── Over ── */}
         <View style={s.section}>
@@ -677,9 +704,18 @@ export default function SettingsScreen() {
           <Pressable
             style={({ pressed }) => [s.logoutButton, pressed && { opacity: 0.75, transform: [{ scale: 0.98 }] }]}
             onPress={handleLogout}
+            disabled={loggingOut}
           >
             <Text style={s.logoutText}>{t.settings.logout}</Text>
           </Pressable>
+          {logoutConfirm && <View accessibilityRole="alert" style={[s.card, { padding: 16, marginTop: 12, gap: 12 }]}>
+            <Text style={s.rowLabel}>{localText("Lokaal uitloggen?", "Lokal abmelden?", "Log out locally?")}</Text>
+            <Text style={s.rowSub}>{localText("Beëindigt de appaanmelding en verwijdert de lokale MC-sessie en alleen de bekende actieve eigenaarshistorie, outbox en documentkoppelingen. Andere eigenaren en ongemigreerde oude gegevens blijven staan. Dit trekt geen MC-serversessie in en stopt geen cloudtaken.", "Beendet die App-Anmeldung und entfernt die lokale MC-Sitzung sowie nur Verlauf, Outbox und Dokumentverknüpfungen des bekannten aktiven Eigentümers. Andere Eigentümer und nicht migrierte Altdaten bleiben erhalten. Keine MC-Serversperrung oder Beendigung von Cloud-Aufgaben.", "Ends app sign-in and removes the local MC session and only the known active owner's history, outbox and document links. Other owners and unmigrated legacy data remain. This does not revoke MC server access or stop cloud tasks.")}</Text>
+            <View style={{ flexDirection: "row", gap: 20 }}>
+              <Pressable accessibilityRole="button" onPress={() => setLogoutConfirm(false)} style={{ padding: 12 }}><Text style={s.rowLabel}>{localText("Annuleren", "Abbrechen", "Cancel")}</Text></Pressable>
+              <Pressable accessibilityRole="button" onPress={confirmLogout} style={{ padding: 12 }}><Text style={s.logoutText}>{t.settings.logout}</Text></Pressable>
+            </View>
+          </View>}
         </View>
 
       </ScrollView>
@@ -736,10 +772,10 @@ const s = StyleSheet.create({
     paddingHorizontal: 16, paddingVertical: 14,
   },
   rowBorder: { borderTopWidth: 1, borderTopColor: C.border },
-  rowLeft: { flexDirection: "row", alignItems: "center", gap: 12 },
+  rowLeft: { flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0, flexShrink: 1 },
   rowIcon: { width: 34, height: 34, borderRadius: 10, alignItems: "center", justifyContent: "center" },
   rowLabel: { fontSize: 15, color: C.text, fontWeight: "500", fontFamily: FONT },
-  rowSub: { fontSize: 11, color: C.muted, marginTop: 2, fontFamily: FONT },
+  rowSub: { flexShrink: 1, fontSize: 11, color: C.muted, marginTop: 2, fontFamily: FONT },
   rowValue: { fontSize: 13, color: C.muted, fontFamily: FONT },
 
   connectedBadge: {
@@ -756,79 +792,90 @@ const s = StyleSheet.create({
   logoutText: { fontSize: 15, color: C.red, fontWeight: "700", fontFamily: FONT_BOLD },
 
   locationInput: {
+    minWidth: 0, flexShrink: 1,
     backgroundColor: "rgba(255,255,255,0.06)",
     borderWidth: 1, borderColor: "rgba(0,212,212,0.25)",
-    borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10,
+    borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10, minHeight: 44,
     fontSize: 14, color: C.text, fontFamily: FONT,
   },
   locationSaveBtn: {
     backgroundColor: C.cyan, borderRadius: 12,
     paddingHorizontal: 16, paddingVertical: 10,
-    alignItems: "center", justifyContent: "center", minWidth: 80,
+    alignItems: "center", justifyContent: "center", minWidth: 80, minHeight: 44,
   },
   locationSaveBtnText: { fontSize: 13, fontWeight: "700", color: C.bg, fontFamily: FONT_BOLD },
 });
 
 // ─── Voice Clone Section Component ─────────────────────────────────────────
-const VOICE_CLONE_KEY = "@higgins_settings_voice_clone_id";
-
-function VoiceCloneSection({ t, language }: { t: any; language: string }) {
+export function VoiceCloneSection({ t, language }: { t: any; language: string }) {
   const [cloneName, setCloneName] = useState("");
   const [isCloning, setIsCloning] = useState(false);
-  const [cloneResult, setCloneResult] = useState<"success" | "error" | null>(null);
+  const [cloneResult, setCloneResult] = useState<"success" | "sample" | "error" | null>(null);
   const [savedVoiceId, setSavedVoiceId] = useState<string | null>(null);
-
   const cloneMutation = trpc.higgins.voiceClone.useMutation();
+  const active = useRef(true);
+  const pending = useRef(false);
+  const generation = useRef(0);
 
   useEffect(() => {
-    AsyncStorage.getItem(VOICE_CLONE_KEY).then(id => {
-      if (id) setSavedVoiceId(id);
+    active.current = true;
+    const id = ++generation.current;
+    const authGeneration = Auth.getAuthGeneration();
+    void commandSession().then(session => AsyncStorage.getItem(ownerVoiceCloneKey(session.owner)))
+      .then(value => { if (active.current && id === generation.current && authGeneration === Auth.getAuthGeneration()) setSavedVoiceId(value); })
+      .catch(() => {});
+    const unsubscribe = Auth.subscribeAuthChanges(() => {
+      ++generation.current;
+      if (active.current) { setSavedVoiceId(null); setCloneResult(null); }
     });
+    return () => { active.current = false; ++generation.current; unsubscribe(); };
   }, []);
 
   const handlePickAndClone = useCallback(async () => {
+    if (pending.current) return;
+    pending.current = true;
+    const id = ++generation.current;
+    const authGeneration = Auth.getAuthGeneration();
+    const current = () => active.current && id === generation.current && authGeneration === Auth.getAuthGeneration();
+    setIsCloning(true);
+    setCloneResult(null);
+    let writtenKey: string | null = null;
     try {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: ["audio/*"],
-        copyToCacheDirectory: true,
-      });
-
-      if (result.canceled || !result.assets?.[0]) return;
-
+      const session = await commandSession();
+      if (!current()) return;
+      const result = await DocumentPicker.getDocumentAsync({ type: ["audio/*"], copyToCacheDirectory: true });
+      if (!current() || result.canceled || !result.assets?.[0]) return;
       const asset = result.assets[0];
       const name = cloneName.trim() || (t.settings.voiceCloneNamePlaceholder ?? "My Voice");
-
-      setIsCloning(true);
-      setCloneResult(null);
-
-      // Read file as base64
-      const base64 = await FileSystem.readAsStringAsync(asset.uri, {
-        encoding: FileSystem.EncodingType.Base64,
+      if (name.length > 100 || (asset.mimeType && !asset.mimeType.startsWith("audio/"))) throw new Error("CLONE_INPUT_INVALID");
+      const base64 = await readPickedFileBase64(asset, {
+        platform: Platform.OS,
+        readNative: uri => FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
       });
-
-      const mimeType = asset.mimeType || "audio/m4a";
-
-      const res = await cloneMutation.mutateAsync({
-        name,
-        audioBase64: base64,
-        mimeType,
-        removeBackgroundNoise: true,
+      if (!current() || (await commandSession()).owner !== session.owner) return;
+      const resultValue = await cloneMutation.mutateAsync({ name, audioBase64: base64, mimeType: asset.mimeType || "audio/m4a", removeBackgroundNoise: true });
+      if (!current()) return;
+      const res = resultValue as { success?: boolean; voiceId?: string; status?: string };
+      // Cloud sample-storage acknowledgements are not active voice clones.
+      if (res.status === "sample_stored") { setCloneResult("sample"); return; }
+      if (!res.success || typeof res.voiceId !== "string" || !res.voiceId.trim()) throw new Error("CLONE_NOT_CONFIRMED");
+      if ((await commandSession()).owner !== session.owner || !current()) return;
+      writtenKey = ownerVoiceCloneKey(session.owner);
+      const voiceId = res.voiceId;
+      const key = writtenKey;
+      await runOwnerStorageOperation(AsyncStorage, async () => {
+        if (!current()) return;
+        await AsyncStorage.setItem(key, voiceId);
+        if (!current()) await AsyncStorage.removeItem(key);
       });
-
-      if (res.success && res.voiceId) {
-        await AsyncStorage.setItem(VOICE_CLONE_KEY, res.voiceId);
-        setSavedVoiceId(res.voiceId);
-        setCloneResult("success");
-        hapticNotification(Haptics.NotificationFeedbackType.Success);
-      } else {
-        setCloneResult("error");
-        hapticNotification(Haptics.NotificationFeedbackType.Error);
-      }
-    } catch (err) {
-      setCloneResult("error");
-      hapticNotification(Haptics.NotificationFeedbackType.Error);
+      if (!current()) return;
+      setSavedVoiceId(res.voiceId);
+      setCloneResult("success");
+    } catch {
+      if (current()) setCloneResult("error");
     } finally {
-      setIsCloning(false);
+      pending.current = false;
+      if (current()) setIsCloning(false);
     }
   }, [cloneName, cloneMutation, t]);
 
@@ -897,12 +944,13 @@ function VoiceCloneSection({ t, language }: { t: any; language: string }) {
           {/* Result feedback */}
           {cloneResult === "success" && (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}>
-              <Text style={{ fontSize: 12, color: C.green, fontFamily: FONT }}>✓ {t.settings.voiceCloneSuccess ?? "Voice cloned successfully!"}</Text>
+              <Text style={{ fontSize: 12, color: C.green, fontFamily: FONT }}>✓ {language === "de" ? "Stimme gespeichert; nicht als aktive Wiedergabestimme verbunden." : language === "en" ? "Voice saved; not connected as the active playback voice." : "Stem opgeslagen; niet als actieve afspeelstem gekoppeld."}</Text>
             </View>
           )}
+          {cloneResult === "sample" && <Text style={s.rowSub}>{language === "de" ? "Probe gespeichert; kein aktiver Stimmklon bestätigt." : language === "en" ? "Sample stored; no active voice clone confirmed." : "Sample opgeslagen; geen actieve stemkloon bevestigd."}</Text>}
           {cloneResult === "error" && (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}>
-              <Text style={{ fontSize: 12, color: C.red, fontFamily: FONT }}>✗ {t.settings.voiceCloneError ?? "Voice cloning failed."}</Text>
+              <Text style={{ fontSize: 12, color: C.red, fontFamily: FONT }}>✗ {language === "de" ? "Klon nicht bestätigt. MC-Anmeldung oder Anbieterprüfung nötig; nicht automatisch wiederholt." : language === "en" ? "Clone not confirmed. MC sign-in or provider check required; not automatically retried." : "Kloon niet bevestigd. MC-aanmelding of providercontrole nodig; niet automatisch herhaald."}</Text>
             </View>
           )}
 
@@ -911,7 +959,7 @@ function VoiceCloneSection({ t, language }: { t: any; language: string }) {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 4 }}>
               <View style={[s.connectedBadge, { backgroundColor: C.greenDim }]}>
                 <View style={[s.statusDot, { backgroundColor: C.green }]} />
-                <Text style={[s.statusText, { color: C.green }]}>Actief</Text>
+                <Text style={[s.statusText, { color: C.green }]}>{language === "de" ? "Gespeichert" : language === "en" ? "Saved" : "Opgeslagen"}</Text>
               </View>
               <Text style={{ fontSize: 10, color: C.muted, fontFamily: FONT }}>
                 ID: {savedVoiceId.slice(0, 8)}...

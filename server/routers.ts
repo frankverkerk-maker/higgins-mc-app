@@ -2,7 +2,8 @@ import { z } from "zod";
 import { COOKIE_NAME } from "../shared/const.js";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
-import { publicProcedure, router } from "./_core/trpc";
+import { router } from "./_core/trpc";
+import { legacyGuardedPublicProcedure as publicProcedure } from "./legacy-execution-guard";
 import { invokeLLM } from "./_core/llm";
 import { transcribeAudio } from "./_core/voiceTranscription";
 import { storagePut, storagePut as storageUpload } from "./storage";
@@ -1224,4 +1225,3 @@ Antwoord ALLEEN in dit JSON formaat:
   }),
 });
 export type AppRouter = typeof appRouter;
-

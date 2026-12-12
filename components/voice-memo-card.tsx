@@ -25,6 +25,7 @@ const FONT_BOLD = Platform.OS === "ios" ? "Avenir-Heavy" : undefined;
 
 interface VoiceMemoCardProps {
   audioUri: string;
+  isActive?: () => boolean;
   duration: number; // seconds
   transcript?: string;
   labels: {
@@ -40,21 +41,29 @@ function formatDuration(seconds: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export function VoiceMemoCard({ audioUri, duration, transcript, labels }: VoiceMemoCardProps) {
+export function VoiceMemoCard({ audioUri, duration, transcript, labels, isActive }: VoiceMemoCardProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const playerRef = useRef<AudioPlayer | null>(null);
+  const generation = useRef(0);
+  const mounted = useRef(true);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
+      mounted.current = false;
+      generation.current++;
       if (playerRef.current) {
         try { playerRef.current.remove(); } catch (_) {}
         playerRef.current = null;
       }
     };
-  }, []);
+  }, [audioUri]);
 
   const togglePlayback = useCallback(async () => {
+    if (isActive && !isActive()) return;
+    const request = ++generation.current;
+    const current = () => mounted.current && generation.current === request && (!isActive || isActive());
     if (isPlaying && playerRef.current) {
       try { playerRef.current.pause(); } catch (_) {}
       setIsPlaying(false);
@@ -69,12 +78,13 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels }: VoiceM
 
     try {
       await setAudioModeAsync({ playsInSilentMode: true });
+      if (!current()) return;
       const player = createAudioPlayer(audioUri);
       playerRef.current = player;
       setIsPlaying(true);
 
       player.addListener("playbackStatusUpdate", (status) => {
-        if (status.didJustFinish) {
+        if (status.didJustFinish && current() && playerRef.current === player) {
           setIsPlaying(false);
           try { player.remove(); } catch (_) {}
           playerRef.current = null;
@@ -83,9 +93,9 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels }: VoiceM
 
       player.play();
     } catch (_) {
-      setIsPlaying(false);
+      if (current()) setIsPlaying(false);
     }
-  }, [isPlaying, audioUri]);
+  }, [isPlaying, audioUri, isActive]);
 
   return (
     <View style={styles.container}>
@@ -93,6 +103,8 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels }: VoiceM
       <View style={styles.row}>
         <Pressable
           onPress={togglePlayback}
+          accessibilityRole="button"
+          accessibilityLabel={labels.voiceMemo}
           style={({ pressed }) => [styles.playBtn, pressed && { opacity: 0.7 }]}
         >
           <Text style={styles.playIcon}>{isPlaying ? "⏸" : "▶️"}</Text>
@@ -124,6 +136,8 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels }: VoiceM
       {transcript && (
         <Pressable
           onPress={() => setShowTranscript(!showTranscript)}
+          accessibilityRole="button"
+          accessibilityLabel={labels.voiceMemoTranscript}
           style={({ pressed }) => [styles.transcriptToggle, pressed && { opacity: 0.7 }]}
         >
           <Text style={styles.transcriptToggleText}>
@@ -154,8 +168,8 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   playBtn: {
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
     borderRadius: 18,
     backgroundColor: C.cyanDim,
     borderWidth: 1,

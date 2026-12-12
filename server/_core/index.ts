@@ -15,6 +15,7 @@ import { getTaskStatus as manusGetTaskStatus } from "../manus-agent-service";
 import { loadPushTokensFromDb } from "../push-service";
 import { teamDirectoryHandler } from "../team-directory";
 import { withWebBootShell } from "../web-boot";
+import { appBrowserOrigins, browserCors } from "../browser-cors";
 
 // REMOVED: findAvailablePort caused port mismatch bugs
 // Server MUST always bind to port 3000 so client can reliably connect
@@ -24,26 +25,12 @@ async function startServer() {
   const app = express();
   const server = createServer(app);
 
-  // Enable CORS for all routes - reflect the request origin to support credentials
-  app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin) {
-      res.header("Access-Control-Allow-Origin", origin);
-    }
-    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    res.header(
-      "Access-Control-Allow-Headers",
-      "Origin, X-Requested-With, Content-Type, Accept, Authorization",
-    );
-    res.header("Access-Control-Allow-Credentials", "true");
-
-    // Handle preflight requests
-    if (req.method === "OPTIONS") {
-      res.sendStatus(200);
-      return;
-    }
-    next();
-  });
+  // Browser origins are explicit; CORS is not a substitute for MC authorization.
+  app.use(browserCors(appBrowserOrigins([
+    process.env.EXPO_WEB_PREVIEW_URL,
+    process.env.EXPO_PACKAGER_PROXY_URL,
+    process.env.EXPO_PUBLIC_API_BASE_URL,
+  ], process.env.NODE_ENV !== "production")));
 
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));

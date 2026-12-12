@@ -62,4 +62,16 @@ describe("Higgins Tower: 11 vaste afdelingsniveaus", () => {
     expect(tower.floors).toHaveLength(11);
     expect(tower.totalAgents).toBe(getTeam("internal").length);
   });
+
+  it("preserves classification for new internal departments and never exports stale activity fields", () => {
+    const team = [...agents, { name: "Secret", role: "Reader", department: "Restricted Research", isClassified: true, status: "busy", currentTask: "Sensitive task" }];
+    const meta = [...DEPARTMENTS, { id: "external:Research", name: "Restricted Research", head: "Secret" }];
+    const tower = projectTower(team, meta, "internal", false);
+    const other = tower.floors.find(floor => floor.number === 0)!;
+    expect(other.restricted).toBe(true);
+    expect(other.departments[0].classified).toBe(true);
+    expect(other.departments[0].agents[0]).not.toHaveProperty("currentTask");
+    expect(other.departments[0].agents[0]).not.toHaveProperty("status");
+    expect(projectTower(team, meta, "whitelab", true).floors).toHaveLength(8);
+  });
 });

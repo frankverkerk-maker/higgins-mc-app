@@ -8,7 +8,7 @@ import {
   KeyboardAvoidingView,
   ScrollView,
 } from "react-native";
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { router } from "expo-router";
 import Animated, {
   useSharedValue,
@@ -47,6 +47,19 @@ export default function OnboardingScreen() {
   const { t, language, setLanguage } = useLanguage();
   const [name, setName] = useState("");
   const [step, setStep] = useState<"intro" | "name" | "welcome">("intro");
+  const pending = useRef(false);
+  const mounted = useRef(true);
+  const redirectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (redirectTimer.current) clearTimeout(redirectTimer.current);
+    };
+  }, []);
 
   // Animaties
   const logoOpacity  = useSharedValue(0);
@@ -70,13 +83,21 @@ export default function OnboardingScreen() {
 
   const handleContinue = async () => {
     const trimmed = name.trim();
-    if (!trimmed) return;
-    await AsyncStorage.setItem(USER_NAME_KEY, trimmed);
-    setStep("welcome");
-    // Na 2 seconden naar de app
-    setTimeout(() => {
-      router.replace("/(tabs)");
-    }, 2200);
+    if (!trimmed || pending.current) return;
+    pending.current = true;
+    setSaving(true);
+    setSaveError(false);
+    try {
+      await AsyncStorage.setItem(USER_NAME_KEY, trimmed);
+      if (!mounted.current) return;
+      setStep("welcome");
+      redirectTimer.current = setTimeout(() => {
+        if (mounted.current) router.replace("/(tabs)");
+      }, 2200);
+    } catch {
+      if (mounted.current) { setSaveError(true); setSaving(false); }
+      pending.current = false;
+    }
   };
 
   if (step === "welcome") {
@@ -170,7 +191,7 @@ export default function OnboardingScreen() {
               pressed && { opacity: 0.85 },
             ]}
             onPress={handleContinue}
-            disabled={!name.trim()}
+            disabled={!name.trim() || saving}
           >
             <Text style={[s.buttonText, !name.trim() && { color: C.muted }]}>
               {t.onboarding.startButton}
@@ -178,8 +199,9 @@ export default function OnboardingScreen() {
           </Pressable>
 
           <Text style={s.disclaimer}>
-            {t.onboarding.nameRequired}
+            {language === "de" ? "Nur lokaler Anzeigename. Keine Konto- oder MC-Anmeldung." : language === "en" ? "Local display name only. This does not sign in to an account or MC." : "Alleen een lokale weergavenaam. Dit meldt je niet aan bij een account of MC."}
           </Text>
+          {saveError && <Text accessibilityRole="alert" style={[s.disclaimer, { color: "#F87171" }]}>{language === "de" ? "Speichern fehlgeschlagen. Bitte erneut versuchen." : language === "en" ? "Could not save. Please try again." : "Opslaan mislukt. Probeer opnieuw."}</Text>}
         </Animated.View>
       </ScrollView>
     </KeyboardAvoidingView>

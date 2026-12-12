@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import {
   View,
   Text,
@@ -21,6 +21,11 @@ import { USER_NAME_KEY } from "@/app/onboarding";
 import { trpc } from "@/lib/trpc";
 import { useLanguage } from "@/lib/language-provider";
 import { mobileLayout } from "@/lib/mobile-layout";
+import {
+  commandHomeCopy, commandChatPrefill, isCommandAuthError, parseCommandApprovals,
+  parseCommandMorningBrief, parseCommandDailyBrief, readCommandCloudHealth, performCommandApproval, reconcileCommandApprovals,
+  type CommandApproval as Approval, type ApprovalOutcome, type CloudReachability,
+} from "../../lib/command-home-state";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 const C = {
@@ -43,9 +48,7 @@ const C = {
 const FONT      = Platform.OS === "ios" ? "Avenir" : undefined;
 const FONT_BOLD = Platform.OS === "ios" ? "Avenir-Heavy" : undefined;
 
-// ─── Mock data (vertaald via builders zodat alles meedraait met de taal) ────────
-type Approval = { id: string; agent: string; action: string; time: string };
-
+// Fixed examples below are labelled explicitly; approvals never use demo data.
 function buildPriorities(t: any) {
   return [
     { id: "p1", label: t.dashboard.prio1, agent: "Warren", urgent: true },
@@ -62,13 +65,6 @@ function buildQuickCommands(t: any) {
     { id: "q4", icon: "✉️", label: t.dashboard.qcDelegateEmail },
     { id: "q5", icon: "🔍", label: t.dashboard.qcSearchInfo },
     { id: "q6", icon: "⚡", label: t.dashboard.qcQuickAction },
-  ];
-}
-
-function buildApprovals(t: any): Approval[] {
-  return [
-    { id: "a1", agent: "Nathalie",  action: t.dashboard.approvalNathalieAction,  time: `14 ${t.dashboard.timeMinAgo}` },
-    { id: "a2", agent: "Warren", action: t.dashboard.approvalWarrenAction, time: `1 ${t.dashboard.timeHourAgo}` },
   ];
 }
 
@@ -91,20 +87,42 @@ export default function DashboardScreen() {
   const QUICK_COMMANDS = buildQuickCommands(t);
   const AGENT_PULSE = buildAgentPulse(t);
   const [userName, setUserName] = useState<string | null>(null);
-  const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({});
+  const copy = commandHomeCopy(language);
+  const utils = trpc.useUtils();
+  const [approvalFeedback, setApprovalFeedback] = useState<Record<string, ApprovalOutcome>>({});
+  const [retainedApprovals, setRetainedApprovals] = useState<Record<string, Approval>>({});
+  const [confirmedIds, setConfirmedIds] = useState<Set<string>>(() => new Set());
+  const [pendingApproval, setPendingApproval] = useState<string | null>(null);
+  const approvalInFlight = useRef(false);
+  const attemptedIds = useRef(new Set<string>());
+  const mounted = useRef(false);
+  const contextVersion = useRef(0);
   const [weatherLocation, setWeatherLocation] = useState<{ lat: number; lon: number; name: string } | undefined>(undefined);
-  const [mcCloudStatus, setMcCloudStatus] = useState<"online" | "degraded" | "offline">("online");
+  const [mcCloudStatus, setMcCloudStatus] = useState<CloudReachability>("unknown");
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; contextVersion.current += 1; };
+  }, []);
+  useEffect(() => {
+    contextVersion.current += 1;
+    setApprovalFeedback({}); setRetainedApprovals({}); setConfirmedIds(new Set()); setPendingApproval(null);
+    approvalInFlight.current = false;
+    attemptedIds.current.clear();
+  }, [userName]);
 
   // Subtiele puls animatie op de status dot
   const pulseAnim = useRef(new Animated.Value(1)).current;
   useEffect(() => {
-    Animated.loop(
+    const animation = Animated.loop(
       Animated.sequence([
         Animated.timing(pulseAnim, { toValue: 1.6, duration: 1200, useNativeDriver: true }),
         Animated.timing(pulseAnim, { toValue: 1, duration: 1200, useNativeDriver: true }),
       ])
-    ).start();
-  }, []);
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [pulseAnim]);
 
   // Live Morning Briefing via server
   const briefQuery = trpc.higgins.morningBrief.useQuery(
@@ -124,17 +142,25 @@ export default function DashboardScreen() {
     { staleTime: 30 * 1000, refetchInterval: 30 * 1000 }
   );
 
-  // Use live approvals from server, fallback to localized mock if loading
-  const [approvals, setApprovals] = useState<Approval[]>(() => buildApprovals(t));
-
-  // Houd fallback-goedkeuringen in sync met de taal zolang er geen live data is
-  useEffect(() => {
-    if (!approvalsQuery.data) setApprovals(buildApprovals(t));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t]);
+  const parsedApprovals = useMemo(() => parseCommandApprovals(approvalsQuery.data), [approvalsQuery.data]);
+  const approvalsReady = approvalsQuery.isSuccess && !approvalsQuery.isError && parsedApprovals !== null;
+  // Retain attempted cards on any uncertain/error outcome, even during a failed poll.
+  // Confirmed IDs remain suppressed if a stale list briefly returns them again.
+  const approvals = reconcileCommandApprovals(parsedApprovals, retainedApprovals, confirmedIds);
+  const brief = parseCommandMorningBrief(briefQuery.data);
+  const daily = parseCommandDailyBrief(dailyQuery.data);
+  const queryMessage = (query: { isLoading: boolean; isError: boolean; error: unknown }, valid: boolean) =>
+    query.isError ? (isCommandAuthError(query.error) ? copy.auth : copy.unavailable)
+      : query.isLoading ? copy.loading : !valid ? copy.contract : copy.empty;
+  const approvalMessage = queryMessage(approvalsQuery, parsedApprovals !== null);
+  const dailyMessage = queryMessage(dailyQuery, daily !== null);
+  const openChat = (prefill?: string) => {
+    if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    router.push(prefill ? commandChatPrefill(prefill) : "/chat");
+  };
 
   // Render an ISO timestamp as a localized relative time ("zojuist", "14 min geleden", "2 u geleden").
-  // Non-ISO strings (the no-key mock already says e.g. "14 min geleden") are passed through unchanged.
+  // Existing relative-time strings from MC are passed through unchanged.
   const formatApprovalTime = useCallback((raw: string): string => {
     const ts = Date.parse(raw);
     if (Number.isNaN(ts)) return raw;
@@ -147,15 +173,6 @@ export default function DashboardScreen() {
     return `${diffD} ${t.dashboard.timeDayAgo}`;
   }, [t]);
 
-  useEffect(() => {
-    if (approvalsQuery.data) {
-      // Trust the server's real list — including an empty array (nothing to approve).
-      setApprovals(
-        approvalsQuery.data.map((a: any) => ({ ...a, time: formatApprovalTime(a.time) })),
-      );
-    }
-  }, [approvalsQuery.data, formatApprovalTime]);
-
   // Uitklapbare secties
   const [expandedSection, setExpandedSection] = useState<string | null>(null);
   const toggleSection = (id: string) => {
@@ -164,83 +181,89 @@ export default function DashboardScreen() {
   };
 
   // Approval mutation
-  const approvalMutation = trpc.higgins.processApproval.useMutation();
+  const approvalMutation = trpc.higgins.processApproval.useMutation({ retry: false });
 
   useEffect(() => {
+    let active = true;
     AsyncStorage.getItem(USER_NAME_KEY).then((name) => {
-      if (name) setUserName(name);
-    });
+      if (active && name) setUserName(name);
+    }).catch(() => {});
     AsyncStorage.getItem("@higgins_weather_coords").then((val) => {
-      if (val) {
-        try { setWeatherLocation(JSON.parse(val)); } catch (_) {}
+      if (active && val) {
+        try {
+          const location = JSON.parse(val);
+          if (location && Number.isFinite(location.lat) && Math.abs(location.lat) <= 90
+            && Number.isFinite(location.lon) && Math.abs(location.lon) <= 180
+            && typeof location.name === "string" && location.name.length <= 500) setWeatherLocation(location);
+        } catch (_) {}
       }
-    });
+    }).catch(() => {});
+    return () => { active = false; };
   }, []);
 
   // MC-cloud proxy health polling (every 30s)
   useEffect(() => {
     let mounted = true;
+    let inFlight = false;
+    let controller: AbortController | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     const checkHealth = async () => {
+      if (!mounted || inFlight) return;
+      inFlight = true;
       try {
         const { getApiBaseUrl } = await import("@/constants/oauth");
-        const resp = await fetch(`${getApiBaseUrl()}/api/proxy-health`, { signal: AbortSignal.timeout(10_000) });
         if (!mounted) return;
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data.mcCloudReachable) setMcCloudStatus("online");
-          else if (data.circuitBreaker?.state === "HALF_OPEN") setMcCloudStatus("degraded");
-          else setMcCloudStatus("offline");
-        } else {
-          setMcCloudStatus("offline");
-        }
+        controller = new AbortController();
+        timeout = setTimeout(() => controller?.abort(), 10_000);
+        const resp = await fetch(`${getApiBaseUrl()}/api/proxy-health`, { signal: controller.signal });
+        const status = await readCommandCloudHealth(resp);
+        if (!mounted) return;
+        setMcCloudStatus(status);
       } catch {
         if (mounted) setMcCloudStatus("offline");
+      } finally {
+        if (timeout) clearTimeout(timeout);
+        inFlight = false;
       }
     };
     checkHealth();
     const interval = setInterval(checkHealth, 30_000);
-    return () => { mounted = false; clearInterval(interval); };
+    return () => {
+      mounted = false;
+      controller?.abort();
+      if (timeout) clearTimeout(timeout);
+      clearInterval(interval);
+    };
   }, []);
 
-  useEffect(() => {
-    if (userName) {
-      approvalsQuery.refetch();
-    }
-  }, [userName, approvalsQuery]);
-
   const handleApproval = useCallback(async (item: Approval, action: "approve" | "reject") => {
-    if (Platform.OS !== "web") {
-      action === "approve"
-        ? Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-        : Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    }
-    try {
-      const result = await approvalMutation.mutateAsync({
+    if (!approvalsReady || approvalInFlight.current || attemptedIds.current.has(item.id) || approvalFeedback[item.id]
+      || confirmedIds.has(item.id) || !parsedApprovals?.some(current => current.id === item.id)) return;
+    const version = contextVersion.current;
+    approvalInFlight.current = true;
+    attemptedIds.current.add(item.id);
+    setPendingApproval(item.id);
+    setRetainedApprovals(prev => ({ ...prev, [item.id]: item }));
+    const outcome = await performCommandApproval(item, action, () => approvalMutation.mutateAsync({
         approvalId: item.id,
         action,
         agentName: item.agent,
         actionDescription: item.action,
         userName: userName ?? undefined,
-      });
-      const higginsReply = typeof result.higginsResponse === "string"
-        ? result.higginsResponse
-        : "Begrepen.";
-      setApprovalFeedback((prev) => ({ ...prev, [item.id]: higginsReply }));
-      setTimeout(() => {
-        setApprovals((prev) => prev.filter((a) => a.id !== item.id));
-      }, 3000);
-    } catch (_) {
-      setApprovalFeedback((prev) => ({ ...prev, [item.id]: "Actie verwerkt." }));
-      setTimeout(() => {
-        setApprovals((prev) => prev.filter((a) => a.id !== item.id));
-      }, 2000);
+      }));
+    if (!mounted.current || version !== contextVersion.current) return;
+    approvalInFlight.current = false;
+    setPendingApproval(null);
+    setApprovalFeedback(prev => ({ ...prev, [item.id]: outcome }));
+    if (outcome.state === "confirmed") {
+      setConfirmedIds(prev => new Set([...prev, item.id]));
+      setRetainedApprovals(prev => { const next = { ...prev }; delete next[item.id]; return next; });
+      if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      // Invalidation of this existing input/key refetches the active list. A failed
+      // refresh must never turn an acknowledged decision into a second mutation.
+      void utils.higgins.getPendingApprovals.invalidate({ userName: userName ?? undefined }).catch(() => {});
     }
-  }, [userName, approvalMutation]);
-
-  const now = new Date();
-  const hour = now.getHours();
-  const greetingWord = hour < 12 ? t.dashboard.morning : hour < 18 ? t.dashboard.afternoon : t.dashboard.evening;
-  const greeting = userName ? `${greetingWord}, ${userName}` : greetingWord;
+  }, [userName, approvalMutation, approvalsReady, approvalFeedback, parsedApprovals, confirmedIds, utils]);
 
   return (
     <ScreenContainer containerClassName="bg-background">
@@ -258,20 +281,20 @@ export default function DashboardScreen() {
               <Text style={s.title}>{t.dashboard.title}</Text>
             </View>
             {/* Weerbadge naast logo */}
-            {!compact && dailyQuery.data?.weather && (
+            {!compact && daily?.weather && (
               <View style={s.weatherBadge}>
-                <Text style={s.weatherBadgeIcon}>{dailyQuery.data.weather.icon ?? "🌡️"}</Text>
+                <Text style={s.weatherBadgeIcon}>{daily.weather.icon}</Text>
                 <Text style={s.weatherBadgeText}>
-                  {dailyQuery.data.weather.temperature}°  {dailyQuery.data.weather.location}
+                  {daily.weather.temperature}°  {daily.weather.location}
                 </Text>
               </View>
             )}
           </View>
           <View style={s.headerRight}>
             <LanguageSwitcher />
-            <View style={[s.statusBadge, mcCloudStatus === "offline" && { backgroundColor: C.redDim, borderColor: "rgba(255,77,106,0.3)" }, mcCloudStatus === "degraded" && { backgroundColor: "rgba(245,158,11,0.15)", borderColor: "rgba(245,158,11,0.3)" }]}>
-              <Animated.View style={[s.statusDot, { transform: [{ scale: pulseAnim }] }, mcCloudStatus === "offline" && { backgroundColor: C.red }, mcCloudStatus === "degraded" && { backgroundColor: "#F59E0B" }]} />
-              <Text style={[s.statusText, mcCloudStatus === "offline" && { color: C.red }, mcCloudStatus === "degraded" && { color: "#F59E0B" }]}>{mcCloudStatus === "online" ? t.common.online : mcCloudStatus === "degraded" ? "Degraded" : t.common.offline}</Text>
+            <View accessibilityLabel={copy.cloudNote} style={[s.statusBadge, mcCloudStatus === "unknown" && { backgroundColor: C.surface2, borderColor: C.muted }, mcCloudStatus === "offline" && { backgroundColor: C.redDim, borderColor: "rgba(255,77,106,0.3)" }, mcCloudStatus === "degraded" && { backgroundColor: "rgba(245,158,11,0.15)", borderColor: "rgba(245,158,11,0.3)" }]}>
+              <Animated.View style={[s.statusDot, { transform: [{ scale: pulseAnim }] }, mcCloudStatus === "unknown" && { backgroundColor: C.muted }, mcCloudStatus === "offline" && { backgroundColor: C.red }, mcCloudStatus === "degraded" && { backgroundColor: "#F59E0B" }]} />
+              <Text style={[s.statusText, mcCloudStatus === "unknown" && { color: C.muted }, mcCloudStatus === "offline" && { color: C.red }, mcCloudStatus === "degraded" && { color: "#F59E0B" }]}>{copy.cloud}: {mcCloudStatus === "online" ? t.common.online : mcCloudStatus === "degraded" ? copy.degraded : mcCloudStatus === "unknown" ? copy.unknownCloud : t.common.offline}</Text>
             </View>
           </View>
         </View>
@@ -282,69 +305,68 @@ export default function DashboardScreen() {
             <HigginsAvatar size={38} />
             <View style={{ flex: 1 }}>
               <Text style={s.briefLabel}>{t.dashboard.morningBriefing}</Text>
-              <Text style={s.briefDate}>{briefQuery.data?.date ?? ""}</Text>
-            </View>
-            <View style={s.newBadge}>
-              <Text style={s.newBadgeText}>{t.dashboard.morningBriefingNew}</Text>
+              <Text style={s.briefDate}>{brief?.date ?? ""}</Text>
             </View>
           </View>
           <Text style={s.briefSummary}>
-            {briefQuery.isLoading ? t.dashboard.morningBriefLoading : briefQuery.data?.brief ?? ""}
+            {briefQuery.isLoading || briefQuery.isError || !brief || !brief.brief.trim()
+              ? queryMessage(briefQuery, brief !== null) : brief.brief}
           </Text>
           <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t.dashboard.discussWithHiggins}
+            accessibilityState={{ disabled: !brief?.brief.trim() || briefQuery.isError }}
+            disabled={!brief?.brief.trim() || briefQuery.isError}
             style={({ pressed }) => [s.briefCta, pressed && { opacity: 0.75, transform: [{ scale: 0.97 }] }]}
-            onPress={() => {
-              try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch (_) {}
-              router.push("/chat");
-            }}
+            onPress={() => brief?.brief.trim() && openChat(`${copy.discuss}\n\n${brief.brief}`)}
           >
             <Text style={s.briefCtaText}>{t.dashboard.discussWithHiggins}</Text>
           </Pressable>
         </View>
 
         {/* ── Weer ── */}
-        <Pressable onPress={() => toggleSection("weather")} style={s.infoCard}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: expandedSection === "weather" }} onPress={() => toggleSection("weather")} style={s.infoCard}>
           <View style={s.infoCardHeader}>
             <Text style={s.infoCardIcon}>
-              {dailyQuery.data?.weather?.icon ?? "🌡️"}
+              {daily?.weather?.icon ?? "🌡️"}
             </Text>
             <View style={{ flex: 1 }}>
               <Text style={s.infoCardTitle}>
                 {language === "de" ? "Wetter heute" : language === "en" ? "Today's Weather" : "Weer vandaag"}
               </Text>
-              {dailyQuery.data?.weather && (
+              {daily?.weather && !dailyQuery.isError ? (
                 <Text style={s.infoCardSubtitle}>
-                  {dailyQuery.data.weather.temperature}°C · {dailyQuery.data.weather.description} · {dailyQuery.data.weather.location}
+                  {daily.weather.temperature}°C · {daily.weather.description} · {daily.weather.location}
                 </Text>
-              )}
+              ) : <Text style={s.infoCardSubtitle}>{dailyMessage}</Text>}
             </View>
             <Text style={[s.chevron, expandedSection === "weather" && s.chevronOpen]}>›</Text>
           </View>
-          {expandedSection === "weather" && dailyQuery.data?.weather && (
+          {expandedSection === "weather" && daily?.weather && !dailyQuery.isError && (
             <View style={s.infoCardBody}>
               <View style={s.weatherGrid}>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
-                  <Text style={s.weatherValue}>{dailyQuery.data.weather.tempMax}°/{dailyQuery.data.weather.tempMin}°</Text>
+                  <Text style={s.weatherValue}>{daily.weather.tempMax}°/{daily.weather.tempMin}°</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Max/Min" : "Max/Min"}</Text>
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
-                  <Text style={s.weatherValue}>{dailyQuery.data.weather.feelsLike}°C</Text>
+                  <Text style={s.weatherValue}>{daily.weather.feelsLike}°C</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Gefühlt" : language === "en" ? "Feels like" : "Gevoeld"}</Text>
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
-                  <Text style={s.weatherValue}>{dailyQuery.data.weather.windSpeed} km/h</Text>
+                  <Text style={s.weatherValue}>{daily.weather.windSpeed} km/h</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Wind" : "Wind"}</Text>
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
-                  <Text style={s.weatherValue}>{dailyQuery.data.weather.humidity}%</Text>
+                  <Text style={s.weatherValue}>{daily.weather.humidity}%</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Luftfeuchtigkeit" : language === "en" ? "Humidity" : "Vochtigheid"}</Text>
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
-                  <Text style={s.weatherValue}>UV {dailyQuery.data.weather.uvIndex}</Text>
+                  <Text style={s.weatherValue}>UV {daily.weather.uvIndex}</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "UV-Index" : "UV-index"}</Text>
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
-                  <Text style={s.weatherValue}>{dailyQuery.data.weather.precipitation} mm</Text>
+                  <Text style={s.weatherValue}>{daily.weather.precipitation} mm</Text>
                   <Text style={s.weatherLabel}>{language === "de" ? "Niederschlag" : language === "en" ? "Precipitation" : "Neerslag"}</Text>
                 </View>
               </View>
@@ -353,7 +375,7 @@ export default function DashboardScreen() {
         </Pressable>
 
         {/* ── Wereldnieuws ── */}
-        <Pressable onPress={() => toggleSection("news")} style={s.infoCard}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: expandedSection === "news" }} onPress={() => toggleSection("news")} style={s.infoCard}>
           <View style={s.infoCardHeader}>
             <Text style={s.infoCardIcon}>🌍</Text>
             <View style={{ flex: 1 }}>
@@ -368,19 +390,19 @@ export default function DashboardScreen() {
           </View>
           {expandedSection === "news" && (
             <View style={s.infoCardBody}>
-              {(dailyQuery.data?.worldNews ?? []).map((headline: string, i: number) => (
+              {!dailyQuery.isError && (daily?.worldNews ?? []).map((headline: string, i: number) => (
                 <View key={i} style={s.newsItem}>
                   <View style={s.newsDot} />
                   <Text style={s.newsText}>{headline}</Text>
                 </View>
               ))}
-              {dailyQuery.isLoading && <Text style={s.loadingText}>…</Text>}
+              {(dailyQuery.isLoading || dailyQuery.isError || !daily?.worldNews.length) && <Text style={s.loadingText}>{dailyMessage}</Text>}
             </View>
           )}
         </Pressable>
 
         {/* ── AI & Blockchain ── */}
-        <Pressable onPress={() => toggleSection("tech")} style={s.infoCard}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: expandedSection === "tech" }} onPress={() => toggleSection("tech")} style={s.infoCard}>
           <View style={s.infoCardHeader}>
             <Text style={s.infoCardIcon}>🤖</Text>
             <View style={{ flex: 1 }}>
@@ -395,26 +417,26 @@ export default function DashboardScreen() {
           </View>
           {expandedSection === "tech" && (
             <View style={s.infoCardBody}>
-              {(dailyQuery.data?.techNews ?? []).map((headline: string, i: number) => (
+              {!dailyQuery.isError && (daily?.techNews ?? []).map((headline: string, i: number) => (
                 <View key={i} style={s.newsItem}>
                   <View style={[s.newsDot, { backgroundColor: C.cyan }]} />
                   <Text style={s.newsText}>{headline}</Text>
                 </View>
               ))}
-              {dailyQuery.isLoading && <Text style={s.loadingText}>…</Text>}
+              {(dailyQuery.isLoading || dailyQuery.isError || !daily?.techNews.length) && <Text style={s.loadingText}>{dailyMessage}</Text>}
             </View>
           )}
         </Pressable>
 
         {/* ── Spreuk van de dag ── (alleen tonen als er een quote is) */}
-        {dailyQuery.data?.quote?.text ? (
+        {!dailyQuery.isError && daily?.quote?.text ? (
           <View style={s.quoteCard}>
             <Text style={s.quoteIcon}>💡</Text>
             <Text style={s.quoteText}>
-              "{dailyQuery.data.quote.text}"
+              "{daily.quote.text}"
             </Text>
-            {dailyQuery.data.quote.author ? (
-              <Text style={s.quoteAuthor}>— {dailyQuery.data.quote.author}</Text>
+            {daily.quote.author ? (
+              <Text style={s.quoteAuthor}>— {daily.quote.author}</Text>
             ) : null}
           </View>
         ) : dailyQuery.isLoading ? (
@@ -425,11 +447,11 @@ export default function DashboardScreen() {
         ) : null}
 
         {/* ── Goedkeuringen ── */}
-        {approvals.length === 0 && approvalsQuery.isSuccess && (
+        {(approvals.length === 0 || !approvalsReady) && (
           <View style={s.section}>
             <Text style={s.sectionTitle}>{t.dashboard.awaitingApproval}</Text>
             <View style={s.approvalEmpty}>
-              <Text style={s.approvalEmptyText}>{t.dashboard.noApprovals}</Text>
+              <Text accessibilityLiveRegion="polite" style={s.approvalEmptyText}>{approvalsReady ? t.dashboard.noApprovals : approvalMessage}</Text>
             </View>
           </View>
         )}
@@ -445,31 +467,40 @@ export default function DashboardScreen() {
               <View key={item.id} style={s.approvalCard}>
                 <View style={s.approvalTop}>
                   <Text style={s.approvalAgent}>{item.agent}</Text>
-                  <Text style={s.approvalTime}>{item.time}</Text>
+                  <Text style={s.approvalTime}>{formatApprovalTime(item.time)}</Text>
                 </View>
                 <Text style={s.approvalAction}>{item.action}</Text>
                 {approvalFeedback[item.id] ? (
                   <View style={[s.briefHighlight, { marginTop: 8 }]}>
-                    <Text style={[s.briefHighlightText, { fontSize: 13 }]}>💬 {approvalFeedback[item.id]}</Text>
+                    <Text accessibilityLiveRegion="polite" style={[s.briefHighlightText, { fontSize: 13 }]}>
+                      {copy[approvalFeedback[item.id].state]}
+                    </Text>
                   </View>
                 ) : (
                   <View style={s.approvalButtons}>
                     <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t.dashboard.approve}: ${item.agent} — ${item.action}`}
+                      accessibilityState={{ disabled: !approvalsReady || approvalMutation.isPending || pendingApproval !== null, busy: pendingApproval === item.id }}
                       style={({ pressed }) => [s.btnApprove, pressed && { opacity: 0.75 }, approvalMutation.isPending && { opacity: 0.5 }]}
                       onPress={() => handleApproval(item, "approve")}
-                      disabled={approvalMutation.isPending}
+                      disabled={!approvalsReady || approvalMutation.isPending || pendingApproval !== null}
                     >
                       <Text style={s.btnApproveText}>✓  {t.dashboard.approve}</Text>
                     </Pressable>
                     <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t.dashboard.reject}: ${item.agent} — ${item.action}`}
+                      accessibilityState={{ disabled: !approvalsReady || approvalMutation.isPending || pendingApproval !== null, busy: pendingApproval === item.id }}
                       style={({ pressed }) => [s.btnReject, pressed && { opacity: 0.75 }, approvalMutation.isPending && { opacity: 0.5 }]}
                       onPress={() => handleApproval(item, "reject")}
-                      disabled={approvalMutation.isPending}
+                      disabled={!approvalsReady || approvalMutation.isPending || pendingApproval !== null}
                     >
                       <Text style={s.btnRejectText}>✕  {t.dashboard.reject}</Text>
                     </Pressable>
                   </View>
                 )}
+                {pendingApproval === item.id && <Text accessibilityLiveRegion="polite" style={s.loadingText}>{copy.processing}</Text>}
               </View>
             ))}
           </View>
@@ -478,14 +509,14 @@ export default function DashboardScreen() {
         {/* ── Prioriteiten ── */}
         <View style={s.section}>
           <Text style={s.sectionTitle}>{t.dashboard.prioritiesToday}</Text>
+          <Text style={[s.loadingText, { marginBottom: 10 }]}>{copy.examples}</Text>
           {PRIORITIES.map((item, index) => (
             <Pressable
               key={item.id}
+              accessibilityRole="button"
+              accessibilityLabel={`${copy.examples}: ${item.label}`}
               style={({ pressed }) => [s.priorityItem, pressed && { opacity: 0.75, transform: [{ scale: 0.99 }] }]}
-              onPress={() => {
-                try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch (_) {}
-                router.push("/chat");
-              }}
+              onPress={() => openChat(`${copy.examples}\n${item.label} (${item.agent})`)}
             >
               <View style={[s.priorityNum, item.urgent && s.priorityNumUrgent]}>
                 <Text style={[s.priorityNumText, item.urgent && { color: C.cyan }]}>{index + 1}</Text>
@@ -511,15 +542,14 @@ export default function DashboardScreen() {
             {QUICK_COMMANDS.map((cmd) => (
               <Pressable
                 key={cmd.id}
+                accessibilityRole="button"
+                accessibilityLabel={cmd.label}
                 style={({ pressed }) => [
                   s.commandCard,
                   compact && s.twoColumnItem,
                   pressed && { opacity: 0.7, transform: [{ scale: 0.95 }] },
                 ]}
-                onPress={() => {
-                  try { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch (_) {}
-                  router.push("/chat");
-                }}
+                onPress={() => openChat(cmd.label)}
               >
                 <Text style={s.commandIcon}>{cmd.icon}</Text>
                 <Text style={s.commandLabel}>{cmd.label}</Text>
@@ -531,6 +561,7 @@ export default function DashboardScreen() {
         {/* ── Team Pulse ── */}
         <View style={s.section}>
           <Text style={s.sectionTitle}>{t.tabs.teamPulse}</Text>
+          <Text style={[s.loadingText, { marginBottom: 10 }]}>{copy.examples}</Text>
           {AGENT_PULSE.map((agent) => (
             <View key={agent.id} style={s.pulseItem}>
               <View style={[s.pulseDot, { backgroundColor: agent.status === "active" ? C.green : C.muted }]} />
@@ -547,8 +578,10 @@ export default function DashboardScreen() {
 
         {/* ── CTA ── */}
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t.dashboard.speakWithHiggins}
           style={({ pressed }) => [s.chatCta, pressed && { opacity: 0.85, transform: [{ scale: 0.98 }] }]}
-          onPress={() => router.push("/chat")}
+          onPress={() => openChat()}
         >
           <HigginsAvatar size={42} />
           <View style={{ flex: 1 }}>

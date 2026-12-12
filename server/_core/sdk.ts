@@ -39,8 +39,14 @@ class OAuthService {
   }
 
   private decodeState(state: string): string {
-    const redirectUri = atob(state);
-    return redirectUri;
+    // State is now the platform JSON contract. Route handlers must consume its
+    // browser/client binding BEFORE this provider exchange; decoding is not auth.
+    if (state.length > 2048) throw new Error("Invalid OAuth state");
+    let decoded: { redirectUri?: unknown; nonce?: unknown };
+    try { decoded = JSON.parse(Buffer.from(state, "base64").toString("utf8")); }
+    catch { throw new Error("Invalid OAuth state"); }
+    if (!decoded || typeof decoded.redirectUri !== "string" || typeof decoded.nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(decoded.nonce)) throw new Error("Invalid OAuth state");
+    return decoded.redirectUri;
   }
 
   async getTokenByCode(code: string, state: string): Promise<ExchangeTokenResponse> {
@@ -190,10 +196,11 @@ class SDKServer {
       const secretKey = this.getSessionSecret();
       const { payload } = await jwtVerify(cookieValue, secretKey, {
         algorithms: ["HS256"],
+        requiredClaims: ["exp"],
       });
       const { openId, appId, name } = payload as Record<string, unknown>;
 
-      if (!isNonEmptyString(openId) || !isNonEmptyString(appId) || !isNonEmptyString(name)) {
+      if (!isNonEmptyString(openId) || !isNonEmptyString(appId) || !isNonEmptyString(name) || appId !== ENV.appId) {
         console.warn("[Auth] Session payload missing required fields");
         return null;
       }

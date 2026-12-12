@@ -7,7 +7,9 @@ import { LanguageSwitcher } from "@/components/language-switcher";
 import { AppBackground } from "@/components/app-background";
 import { useLanguage } from "@/lib/language-provider";
 import { useEdition } from "@/lib/edition-provider";
-import { useTeamFeed } from "@/lib/team-feed";
+import { useTeamFeed, directoryCopy } from "@/lib/team-feed";
+import { agentIdentity } from "@/lib/team-feed-mapper";
+import type { Agent } from "@/constants/team";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 const C = {
@@ -63,25 +65,29 @@ const STATUS_COLORS = {
 
 function haptic(style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light) {
   if (Platform.OS !== "web") {
-    try { Haptics.impactAsync(style); } catch (_) {}
+    try { void Haptics.impactAsync(style).catch(() => {}); } catch (_) {}
   }
 }
 
 export default function TeamPulseScreen() {
-  const { t } = useLanguage();
-  const { edition: fallbackEdition } = useEdition();
-  const { team: TEAM, departments: DEPARTMENTS, source, refresh } = useTeamFeed(fallbackEdition);
+  const { t, language } = useLanguage();
+  const copy = directoryCopy(language);
+  const { edition: fallbackEdition, ready } = useEdition();
+  const { team: TEAM, departments: DEPARTMENTS, source, loading, error, refresh } = useTeamFeed(fallbackEdition, { ready });
   const DEPARTMENT_ORDER = DEPARTMENTS.map(d => d.name);
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
+  const coreTeam = [["Higgins", "Executive Office"], ["Nathalie", "Executive Office"], ["Gary", "Marketing & Creative"], ["Warren", "Finance"]]
+    .flatMap(([name, department]) => TEAM.filter(agent => agent.name === name && agent.department === department));
 
   // Never invent status or current work when MC is stale or unavailable.
-  const getActivity = (name: string) => {
-    const agent = TEAM.find(candidate => candidate.name === name);
+  const getActivity = (agent: Agent) => {
     const raw = source === "live" ? agent?.status : undefined;
     const status: keyof typeof STATUS_COLORS =
       raw === "active" ? "active" : raw === "busy" ? "busy" :
       raw === "standby" || raw === "idle" ? "idle" : raw === "offline" ? "offline" : "unknown";
-    return { status, task: source === "live" ? agent?.currentTask : null };
+    const task = source === "live" ? agent.currentTask : null;
+    const label = status === "unknown" ? t.agents.statusUnknown : status === "active" ? t.agents.statusActive : status === "busy" ? t.agents.statusBusy : status === "offline" ? t.agents.statusOffline : t.agents.statusStandby;
+    return { status, task, text: task || label };
   };
 
   const handleAgentPress = (name: string) => {
@@ -102,36 +108,44 @@ export default function TeamPulseScreen() {
           <View style={{ flex: 1 }}>
             <Text style={s.headerLabel}>{t.agents.subtitle.toUpperCase()}</Text>
             <Text style={s.headerTitle}>{t.agents.title}</Text>
-            <Text style={s.headerSub}>{TEAM.length} {t.agents.activeAgents} · {DEPARTMENTS.length} {t.agents.departmentsPlural}</Text>
+            <Text style={s.headerSub}>{TEAM.length} {copy.agents} · {DEPARTMENTS.length} {t.agents.departmentsPlural}</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t.agents.refreshTeam}
+              accessibilityState={{ disabled: loading, busy: loading }}
+              disabled={loading}
               onPress={refresh}
               style={s.sourceRow}
             >
               <View style={[s.sourceDot, { backgroundColor: source === "live" ? C.green : source === "stale" ? C.amber : C.muted }]} />
               <Text style={s.sourceText}>
-                {source === "live" ? t.agents.sourceLive : source === "stale" ? t.agents.sourceStale : t.agents.sourceBuiltin}  ↻
+                {loading ? copy.refreshing : source === "live" ? copy.live : source === "stale" ? copy.stale : t.agents.sourceBuiltin}  ↻
               </Text>
             </Pressable>
+            {!!error && <Text accessibilityLiveRegion="polite" style={s.sourceText}>{error === "auth" ? copy.auth : copy.error}</Text>}
           </View>
           <LanguageSwitcher />
         </View>
 
         {/* ── Live activiteit (kernteam) ── */}
         <View style={s.section}>
-          <Text style={s.sectionTitle}>{t.agents.statusActive}</Text>
+          <Text style={s.sectionTitle}>{copy.core}</Text>
           <View style={s.card}>
-            {["Higgins", "Nathalie", "Gary", "Warren"].map((name, i) => {
-              const act = getActivity(name);
-              const agent = TEAM.find(a => a.name === name);
+            {coreTeam.length === 0 && <Text style={s.emptyRow}>{copy.empty}</Text>}
+            {coreTeam.map((agent, i) => {
+              const name = agent.name;
+              const identity = agentIdentity(agent);
+              const act = getActivity(agent);
               const isHiggins = name === "Higgins";
-              const isExpanded = expandedAgent === name;
+              const isExpanded = expandedAgent === identity;
               return (
                 <Pressable
-                  key={name}
+                  key={identity}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${copy.details}: ${name}, ${agent.department}`}
+                  accessibilityState={{ expanded: isExpanded }}
                   style={({ pressed }) => [s.pulseRow, i > 0 && s.rowBorder, pressed && { opacity: 0.75 }]}
-                  onPress={() => handleAgentPress(name)}
+                  onPress={() => handleAgentPress(identity)}
                 >
                   <View style={[s.statusDot, { backgroundColor: STATUS_COLORS[act.status] }]} />
                   {isHiggins
@@ -146,7 +160,7 @@ export default function TeamPulseScreen() {
                   }
                   <View style={{ flex: 1 }}>
                     <Text style={s.agentName}>{name}</Text>
-                    <Text style={s.agentTask}>{act.task || (act.status === "unknown" ? t.agents.statusUnknown : act.status === "active" ? t.agents.statusActive : act.status === "busy" ? t.agents.statusBusy : act.status === "offline" ? t.agents.statusOffline : t.agents.statusStandby)}</Text>
+                    <Text style={s.agentTask}>{act.text}</Text>
                     {isExpanded && agent && (
                       <Text style={[s.agentTask, { color: C.cyan, marginTop: 4 }]}>{agent.role}</Text>
                     )}
@@ -169,9 +183,6 @@ export default function TeamPulseScreen() {
           const colors = DEPT_COLORS[dept] ?? { bg: C.surface2, text: C.muted };
           const isAddOn = meta?.addOn;
           const isClassified = meta?.classified;
-          // In v2.0 heeft elke afdeling zichtbare agents; placeholder blijft
-          // als vangnet voor een eventueel lege afdeling.
-          const isGhost = false;
           const showNoAgents = agents.length === 0;
 
           return (
@@ -197,28 +208,32 @@ export default function TeamPulseScreen() {
                   <View style={s.emptyRow}>
                     <View style={[s.agentAvatar, { backgroundColor: colors.bg }]}>
                       <Text style={[s.agentAvatarText, { color: colors.text }]}>
-                        {isGhost ? "•" : (meta?.shortName?.charAt(0) ?? "•")}
+                        {meta?.shortName?.charAt(0) ?? "•"}
                       </Text>
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={s.agentName}>
-                        {isGhost ? t.agents.classifiedRoster : t.agents.pipelineTeam}
+                        {copy.empty}
                       </Text>
                       <Text style={s.agentRole}>
-                        {isGhost ? t.agents.classifiedRosterSub : t.agents.pipelineTeamSub}
+                        {copy.emptySub}
                       </Text>
                     </View>
                   </View>
                 ) : (
                   agents.map((agent, i) => {
                     const isHiggins = agent.name === "Higgins";
-                    const isExpanded = expandedAgent === agent.name;
-                    const act = getActivity(agent.name);
+                    const identity = agentIdentity(agent);
+                    const isExpanded = expandedAgent === identity;
+                    const act = getActivity(agent);
                     return (
                       <Pressable
-                        key={agent.name}
+                        key={identity}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${copy.details}: ${agent.name}, ${agent.department}`}
+                        accessibilityState={{ expanded: isExpanded }}
                         style={({ pressed }) => [s.agentRow, i > 0 && s.rowBorder, pressed && { opacity: 0.75 }]}
-                        onPress={() => handleAgentPress(agent.name)}
+                        onPress={() => handleAgentPress(identity)}
                       >
                         {isHiggins
                           ? <HigginsAvatar size={38} />
@@ -235,10 +250,10 @@ export default function TeamPulseScreen() {
                           <Text style={s.agentRole}>{agent.role}</Text>
                           {isExpanded && (
                             <View style={{ marginTop: 6, gap: 4 }}>
-                              {act.status !== "unknown" && (
+                              {(act.status !== "unknown" || !!act.task) && (
                                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                                   <View style={[s.statusDotSmall, { backgroundColor: STATUS_COLORS[act.status] }]} />
-                                  <Text style={[s.agentTask, { color: STATUS_COLORS[act.status] }]}>{act.task || t.agents.statusStandby}</Text>
+                                  <Text style={[s.agentTask, { color: STATUS_COLORS[act.status] }]}>{act.text}</Text>
                                 </View>
                               )}
                               {!!agent.model && (
@@ -257,7 +272,7 @@ export default function TeamPulseScreen() {
                             </View>
                           )}
                         </View>
-                        <Text style={s.chevron}>›</Text>
+                        <Text style={s.chevron}>{isExpanded ? "⌄" : "›"}</Text>
                       </Pressable>
                     );
                   })

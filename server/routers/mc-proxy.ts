@@ -7,16 +7,21 @@
  *
  * Circuit Breaker:
  * - Na 3 opeenvolgende fouten → OPEN state (30s cooldown)
- * - In OPEN state → valt terug op lokale _higgins_local_disabled router
+ * - In OPEN state → SERVICE_UNAVAILABLE, nooit lokale uitvoering
  * - Na cooldown → HALF_OPEN state (probeert 1 request)
  * - Bij succes → CLOSED state (normaal proxyen)
  * ============================================================================
  */
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
+import type { TrpcContext } from "../_core/context";
 import superjson from "superjson";
 import { router, publicProcedure } from "../_core/trpc";
 
-const MC_BASE = "https://higgins-dash-bbdpujw2.manus.space/api/trpc";
+const MC_ORIGIN = "https://higgins-dash-bbdpujw2.manus.space";
+const MC_BASE = `${MC_ORIGIN}/api/trpc`;
+const DEVICE_HEADER = "x-higgins-device-session";
+const PUBLIC_READS = new Set(["getBuilding", "getAgentStatus", "dailyBriefing"]);
 
 export function unwrapTrpcResponse(payload: any): any {
   const resultData = payload?.result?.data;
@@ -26,58 +31,7 @@ export function unwrapTrpcResponse(payload: any): any {
   return payload;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// LOCAL FALLBACK — calls the local _higgins_local_disabled router via internal HTTP
-// ═══════════════════════════════════════════════════════════════════════════
-
-const LOCAL_BASE = "http://127.0.0.1:" + (process.env.PORT || "3000") + "/api/trpc";
-
-async function localFallbackQuery(procedure: string, input: any): Promise<any> {
-  try {
-    const encoded = encodeURIComponent(JSON.stringify({ json: input || {} }));
-    const url = `${LOCAL_BASE}/_higgins_local_disabled.${procedure}?input=${encoded}`;
-    const resp = await fetch(url, {
-      method: "GET",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!resp.ok) {
-      console.error(`[MC-Proxy] Local fallback query ${procedure} failed (${resp.status})`);
-      throw new Error(`Local fallback error: ${resp.status}`);
-    }
-    const data = await resp.json();
-    return unwrapTrpcResponse(data);
-  } catch (err: any) {
-    console.error(`[MC-Proxy] Local fallback query ${procedure} error:`, err.message);
-    throw new Error(`Both MC-cloud and local fallback unavailable for ${procedure}`);
-  }
-}
-
-async function localFallbackMutation(procedure: string, input: any): Promise<any> {
-  try {
-    const url = `${LOCAL_BASE}/_higgins_local_disabled.${procedure}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ json: input }),
-      signal: AbortSignal.timeout(60_000),
-    });
-    if (!resp.ok) {
-      console.error(`[MC-Proxy] Local fallback mutation ${procedure} failed (${resp.status})`);
-      throw new Error(`Local fallback error: ${resp.status}`);
-    }
-    const data = await resp.json();
-    return unwrapTrpcResponse(data);
-  } catch (err: any) {
-    console.error(`[MC-Proxy] Local fallback mutation ${procedure} error:`, err.message);
-    throw new Error(`Both MC-cloud and local fallback unavailable for ${procedure}`);
-  }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// CIRCUIT BREAKER STATE
-// ═══════════════════════════════════════════════════════════════════════════
-
+// Only the existing MC cloud may execute these procedures. No local engine fallback.
 type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
 const circuitBreaker = {
@@ -150,13 +104,13 @@ async function notifyCircuitBreakerOpen(): Promise<void> {
     if (tokens.length === 0) return;
     await sendExpoPushNotifications(tokens, {
       title: "⚠️ MC-Cloud Onbereikbaar",
-      body: `Circuit breaker OPEN — ${circuitBreaker.failureCount} opeenvolgende fouten. Lokale fallback actief.`,
+      body: `Circuit breaker OPEN — ${circuitBreaker.failureCount} opeenvolgende fouten. MC-opdrachten tijdelijk niet beschikbaar; geen lokale uitvoering.`,
       data: { type: "circuit_breaker", state: "OPEN" },
       channelId: "higgins-system",
     });
     console.log("[MC-Proxy] Push notification sent: circuit breaker OPEN");
   } catch (err: any) {
-    console.error("[MC-Proxy] Failed to send circuit breaker push:", err.message);
+    console.error("[MC-Proxy] Failed to send circuit breaker push");
   }
 }
 
@@ -174,7 +128,7 @@ async function notifyCircuitBreakerRecovered(): Promise<void> {
     });
     console.log("[MC-Proxy] Push notification sent: circuit breaker RECOVERED");
   } catch (err: any) {
-    console.error("[MC-Proxy] Failed to send circuit breaker recovery push:", err.message);
+    console.error("[MC-Proxy] Failed to send circuit breaker recovery push");
   }
 }
 
@@ -192,66 +146,116 @@ export function getCircuitBreakerStatus() {
 // PROXY HELPERS (with circuit breaker)
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function proxyQuery(procedure: string, input: any): Promise<any> {
-  if (!shouldProxy()) {
-    console.log(`[MC-Proxy] Circuit breaker OPEN — falling back to local for query: ${procedure}`);
-    return localFallbackQuery(procedure, input);
-  }
+function unavailable(): TRPCError {
+  return new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "MC_CLOUD_UNAVAILABLE" });
+}
 
+function rejectUpstream(status: number): never {
+  if (status === 401) throw new TRPCError({ code: "UNAUTHORIZED", message: "MC_DEVICE_SESSION_REQUIRED" });
+  if (status === 403) throw new TRPCError({ code: "FORBIDDEN", message: "MC_DEVICE_SESSION_FORBIDDEN" });
+  // Authentication/other client rejections are not cloud availability failures.
+  const clientCodes = {
+    400: "BAD_REQUEST", 404: "NOT_FOUND", 405: "METHOD_NOT_SUPPORTED",
+    409: "CONFLICT", 412: "PRECONDITION_FAILED", 429: "TOO_MANY_REQUESTS",
+  } as const;
+  const code = clientCodes[status as keyof typeof clientCodes];
+  if (code) throw new TRPCError({ code, message: "MC_REQUEST_REJECTED" });
+  if (status >= 500) recordFailure();
+  throw unavailable();
+}
+
+const deviceStatusSchema = z.object({
+  paired: z.literal(true),
+  deviceId: z.string().min(1),
+  scopes: z.array(z.string()),
+  authenticatedAt: z.union([z.string().min(1), z.number().finite()]),
+});
+
+/** Verify persistence even if the cloud procedure's enforcement is observe/off.
+ * Status is device proof only, NOT an owner bridge or a locally issued scope grant.
+ * MC retains all owner, per-route scope and recent-authentication decisions.
+ */
+async function verifyDeviceSession(token: string): Promise<void> {
+  let response: Response;
   try {
-    const encoded = encodeURIComponent(JSON.stringify({ json: input || {} }));
-    const url = `${MC_BASE}/higgins.${procedure}?input=${encoded}`;
-    const resp = await fetch(url, {
+    response = await fetch(`${MC_ORIGIN}/api/device/status`, {
       method: "GET",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(15_000), // 15s timeout
+      headers: { [DEVICE_HEADER]: token },
+      credentials: "omit",
+      redirect: "error", // A redirect must never receive this device credential.
+      signal: AbortSignal.timeout(15_000),
     });
-    if (!resp.ok) {
-      const text = await resp.text();
-      console.error(`[MC-Proxy] Query higgins.${procedure} failed (${resp.status}):`, text.slice(0, 200));
-      recordFailure();
-      throw new Error(`MC proxy error: ${resp.status}`);
-    }
-    const data = await resp.json();
-    recordSuccess();
-    return unwrapTrpcResponse(data);
-  } catch (err: any) {
-    if (err.message?.includes("MC proxy error")) throw err;
-    console.error(`[MC-Proxy] Query higgins.${procedure} network error:`, err.message);
+  } catch {
     recordFailure();
-    throw new Error(`MC-cloud unreachable: ${err.message}`);
+    throw unavailable();
+  }
+  if (!response.ok) rejectUpstream(response.status);
+  try {
+    if (!deviceStatusSchema.safeParse(await response.json()).success) throw unavailable();
+  } catch {
+    throw unavailable();
   }
 }
 
-async function proxyMutation(procedure: string, input: any): Promise<any> {
-  if (!shouldProxy()) {
-    console.log(`[MC-Proxy] Circuit breaker OPEN — falling back to local for mutation: ${procedure}`);
-    return localFallbackMutation(procedure, input);
-  }
-
-  try {
-    const url = `${MC_BASE}/higgins.${procedure}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ json: input }),
-      signal: AbortSignal.timeout(60_000), // 60s timeout for mutations (LLM calls can be slow)
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      console.error(`[MC-Proxy] Mutation higgins.${procedure} failed (${resp.status}):`, text.slice(0, 200));
-      recordFailure();
-      throw new Error(`MC proxy error: ${resp.status}`);
+async function proxyRequest(
+  procedure: string, input: unknown, ctx: TrpcContext, method: "GET" | "POST",
+): Promise<any> {
+  const privateRequest = method === "POST" || !PUBLIC_READS.has(procedure);
+  let token: string | undefined;
+  if (privateRequest) {
+    const value = ctx.req.headers[DEVICE_HEADER];
+    // Reject ambiguous/duplicated headers. Never use CC Authorization or cookies.
+    if (typeof value !== "string" || !value.trim() || value.length > 8192 || /[\s,]/.test(value)) {
+      throw new TRPCError({ code: "UNAUTHORIZED", message: "MC_DEVICE_SESSION_REQUIRED" });
     }
-    const data = await resp.json();
-    recordSuccess();
-    return unwrapTrpcResponse(data);
-  } catch (err: any) {
-    if (err.message?.includes("MC proxy error")) throw err;
-    console.error(`[MC-Proxy] Mutation higgins.${procedure} network error:`, err.message);
-    recordFailure();
-    throw new Error(`MC-cloud unreachable: ${err.message}`);
+    token = value;
   }
+  if (!shouldProxy()) throw unavailable();
+  if (token) await verifyDeviceSession(token);
+
+  const serialized = JSON.stringify(superjson.serialize(input === undefined ? {} : input));
+  const path = `${MC_BASE}/higgins.${procedure}`;
+  let response: Response;
+  try {
+    response = await fetch(method === "GET" ? `${path}?input=${encodeURIComponent(serialized)}` : path, {
+      method,
+      headers: { "Content-Type": "application/json", ...(token ? { [DEVICE_HEADER]: token } : {}) },
+      credentials: "omit",
+      redirect: "error",
+      ...(method === "POST" ? { body: serialized } : {}),
+      signal: AbortSignal.timeout(method === "POST" ? 60_000 : 15_000),
+    });
+  } catch {
+    // No token, private response body or potentially credential-bearing error logs.
+    recordFailure();
+    throw unavailable();
+  }
+  if (!response.ok) rejectUpstream(response.status);
+  let data: any;
+  try { data = await response.json(); } catch {
+    recordFailure();
+    throw unavailable();
+  }
+  if (data?.error) {
+    // Keep tRPC auth errors intact even if a gateway returned an HTTP 200 envelope.
+    const error = data.error.json ?? data.error;
+    rejectUpstream(error.data?.httpStatus ?? 500);
+  }
+  let result: any;
+  try { result = unwrapTrpcResponse(data); } catch {
+    recordFailure();
+    throw unavailable();
+  }
+  recordSuccess();
+  return result;
+}
+
+function proxyQuery(procedure: string, input: unknown, ctx: TrpcContext): Promise<any> {
+  return proxyRequest(procedure, input, ctx, "GET");
+}
+
+function proxyMutation(procedure: string, input: unknown, ctx: TrpcContext): Promise<any> {
+  return proxyRequest(procedure, input, ctx, "POST");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -273,7 +277,8 @@ export async function checkMcCloudHealth(): Promise<{
       signal: AbortSignal.timeout(10_000),
     });
     reachable = resp.ok;
-    if (reachable) recordSuccess();
+    // Health reachability is not proof that authenticated procedures recovered.
+    // Observing it must never advance the breaker or send recovery notifications.
   } catch {
     reachable = false;
   }
@@ -297,27 +302,27 @@ export const mcProxyRouter = router({
 
   getBuilding: publicProcedure
     .input(z.any().optional())
-    .query(async ({ input }) => proxyQuery("getBuilding", input)),
+    .query(async ({ input, ctx }) => proxyQuery("getBuilding", input, ctx)),
 
   getAgentStatus: publicProcedure
     .input(z.any().optional())
-    .query(async ({ input }) => proxyQuery("getAgentStatus", input)),
+    .query(async ({ input, ctx }) => proxyQuery("getAgentStatus", input, ctx)),
 
   morningBrief: publicProcedure
     .input(z.any().optional())
-    .query(async ({ input }) => proxyQuery("morningBrief", input)),
+    .query(async ({ input, ctx }) => proxyQuery("morningBrief", input, ctx)),
 
   dailyBriefing: publicProcedure
     .input(z.any().optional())
-    .query(async ({ input }) => proxyQuery("dailyBriefing", input)),
+    .query(async ({ input, ctx }) => proxyQuery("dailyBriefing", input, ctx)),
 
   getPendingApprovals: publicProcedure
     .input(z.any().optional())
-    .query(async ({ input }) => proxyQuery("getPendingApprovals", input)),
+    .query(async ({ input, ctx }) => proxyQuery("getPendingApprovals", input, ctx)),
 
   getTaskStatus: publicProcedure
     .input(z.any().optional())
-    .query(async ({ input }) => proxyQuery("getTaskStatus", input)),
+    .query(async ({ input, ctx }) => proxyQuery("getTaskStatus", input, ctx)),
 
   // ═══════════════════════════════════════════════════════════════════════════
   // MUTATIONS — doorgestuurd naar MC-cloud
@@ -326,6 +331,7 @@ export const mcProxyRouter = router({
   chat: publicProcedure
     .input(z.object({
       message: z.string(),
+      requestId: z.string().regex(/^[a-zA-Z0-9_-]{8,128}$/).optional(),
       history: z.array(z.object({ role: z.string(), content: z.string() })).optional(),
       userName: z.string().optional(),
       language: z.string().optional(),
@@ -340,7 +346,7 @@ export const mcProxyRouter = router({
         })).optional(),
       }).optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("chat", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("chat", input, ctx)),
 
   speak: publicProcedure
     .input(z.object({
@@ -349,7 +355,7 @@ export const mcProxyRouter = router({
       language: z.string().optional(),
       agentName: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("speak", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("speak", input, ctx)),
 
   transcribe: publicProcedure
     .input(z.object({
@@ -357,7 +363,7 @@ export const mcProxyRouter = router({
       language: z.string().optional(),
       mimeType: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("transcribe", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("transcribe", input, ctx)),
 
   transcribeMeeting: publicProcedure
     .input(z.object({
@@ -367,7 +373,7 @@ export const mcProxyRouter = router({
       mimeType: z.string().optional(),
       userName: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("transcribeMeeting", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("transcribeMeeting", input, ctx)),
 
   voiceClone: publicProcedure
     .input(z.object({
@@ -376,7 +382,7 @@ export const mcProxyRouter = router({
       mimeType: z.string().optional(),
       removeBackgroundNoise: z.boolean().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("voiceClone", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("voiceClone", input, ctx)),
 
   uploadPdf: publicProcedure
     .input(z.object({
@@ -388,7 +394,7 @@ export const mcProxyRouter = router({
       mimeType: z.string().optional(),
       userName: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("uploadPdf", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("uploadPdf", input, ctx)),
 
   generatePdf: publicProcedure
     .input(z.object({
@@ -398,7 +404,7 @@ export const mcProxyRouter = router({
       userName: z.string().optional(),
       messages: z.array(z.any()).optional(),
     }).passthrough())
-    .mutation(async ({ input }) => proxyMutation("generatePdf", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("generatePdf", input, ctx)),
 
   exportChat: publicProcedure
     .input(z.object({
@@ -413,14 +419,14 @@ export const mcProxyRouter = router({
       userName: z.string().optional(),
       language: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("exportChat", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("exportChat", input, ctx)),
 
   activateAgent: publicProcedure
     .input(z.object({
       agentName: z.string(),
       active: z.boolean().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("activateAgent", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("activateAgent", input, ctx)),
 
   processApproval: publicProcedure
     .input(z.object({
@@ -430,7 +436,7 @@ export const mcProxyRouter = router({
       actionDescription: z.string().optional(),
       userName: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("processApproval", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("processApproval", input, ctx)),
 
   confirmDelegation: publicProcedure
     .input(z.object({
@@ -443,11 +449,11 @@ export const mcProxyRouter = router({
         task: z.string().optional(),
       })).optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("confirmDelegation", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("confirmDelegation", input, ctx)),
 
   checkBreakingNews: publicProcedure
     .input(z.object({ lang: z.string().optional() }))
-    .mutation(async ({ input }) => proxyMutation("checkBreakingNews", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("checkBreakingNews", input, ctx)),
 
   registerPushToken: publicProcedure
     .input(z.object({
@@ -455,5 +461,5 @@ export const mcProxyRouter = router({
       platform: z.string().optional(),
       language: z.string().optional(),
     }))
-    .mutation(async ({ input }) => proxyMutation("registerPushToken", input)),
+    .mutation(async ({ input, ctx }) => proxyMutation("registerPushToken", input, ctx)),
 });
