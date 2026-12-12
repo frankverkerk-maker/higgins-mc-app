@@ -22,6 +22,8 @@ import { trpc } from "@/lib/trpc";
 import { useLanguage } from "@/lib/language-provider";
 import { getApiBaseUrl } from "@/constants/oauth";
 import { USER_NAME_KEY } from "@/app/onboarding";
+import { commandSession } from "@/lib/command-task-runtime";
+import { commandChatStorageKey } from "@/lib/command-task-client";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 const C = {
@@ -104,8 +106,8 @@ export default function DocsScreen() {
   useEffect(() => {
     const syncFromChat = async () => {
       try {
-        // Use the same key as chat.tsx (CHAT_STORAGE_KEY = "higgins_chat_history_v2")
-        const raw = await AsyncStorage.getItem("higgins_chat_history_v2");
+        const { owner } = await commandSession();
+        const raw = await AsyncStorage.getItem(commandChatStorageKey(owner));
         if (!raw) return;
         const messages: Array<{
           type?: string;

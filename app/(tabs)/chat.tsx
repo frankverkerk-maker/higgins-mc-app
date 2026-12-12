@@ -43,7 +43,11 @@ import { TypingDots } from "@/components/typing-dots";
 import { VoiceWaveform } from "@/components/voice-waveform";
 import { VoiceMemoCard } from "@/components/voice-memo-card";
 import { DelegationTracker } from "@/components/delegation-tracker";
-import { isOnline, enqueueMessage, getQueue, dequeueMessage } from "@/lib/offline-queue";
+import { commandTasks, commandSession } from "@/lib/command-task-runtime";
+import { classifyFailure, commandChatStorageKey, adoptLegacyChatHistory, CommandError } from "@/lib/command-task-client";
+import { useCommandTasks } from "@/hooks/use-command-tasks";
+import { CommandTaskStatus } from "@/components/command-task-status";
+import { getQueue, dequeueMessage } from "@/lib/offline-queue";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
 const C = {
@@ -81,6 +85,7 @@ type Message = {
   role: "user" | "assistant";
   content: string;
   timestamp: Date;
+  requestId?: string;
   type?: MessageType;
   // Offline queue status
   status?: "sent" | "queued" | "failed";
@@ -125,6 +130,18 @@ export default function ChatScreen() {
   const { t, language } = useLanguage();
   const { setChatActive, notifyReply } = useChatUnread();
   const params = useLocalSearchParams<{ prefill?: string; startMeeting?: string }>();
+  const { owner: sessionOwner, records: commandRecords, failure: commandFailure, reconnect } = useCommandTasks();
+  const [chatReady, setChatReady] = useState(false);
+  const [messagesOwner, setMessagesOwner] = useState<string>();
+  const [submissionFailure, setSubmissionFailure] = useState<ReturnType<typeof classifyFailure>>();
+  const submissionLock = useRef(false);
+  const [legacyQueued, setLegacyQueued] = useState(0);
+  useEffect(() => { getQueue().then(queue => setLegacyQueued(queue.length)); }, []);
+  const [legacyHistoryAvailable, setLegacyHistoryAvailable] = useState(false);
+  useEffect(() => {
+    Promise.all([AsyncStorage.getItem(CHAT_STORAGE_KEY), AsyncStorage.getItem("@higgins_legacy_chat_owner_v1"), AsyncStorage.getItem("@higgins_legacy_chat_imported_v1")])
+      .then(([history, bound, imported]) => setLegacyHistoryAvailable(!!history && (!bound || bound === sessionOwner) && imported !== sessionOwner));
+  }, [sessionOwner]);
 
   // Flag the chat as focused so incoming replies don't count as unread while reading.
   useFocusEffect(
@@ -183,39 +200,6 @@ export default function ChatScreen() {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params.startMeeting]);
-
-  // ── Offline queue: flush queued messages when chat is focused ──────────
-  useFocusEffect(
-    useCallback(() => {
-      const flushOfflineQueue = async () => {
-        const queue = await getQueue();
-        if (queue.length === 0) return;
-        const online = await isOnline();
-        if (!online) return;
-
-        for (const qMsg of queue) {
-          try {
-            await chatMutation.mutateAsync({
-              message: qMsg.text,
-              history: [],
-              userName: userName ?? undefined,
-              language,
-            });
-            await dequeueMessage(qMsg.id);
-            // Update the queued message status to sent
-            setMessages(prev => prev.map(m =>
-              m.status === "queued" && m.content === qMsg.text
-                ? { ...m, status: "sent" as const }
-                : m
-            ));
-          } catch {
-            break; // Stop flushing on first failure
-          }
-        }
-      };
-      flushOfflineQueue();
-    }, [userName, language])
-  );
 
   // Vergadering opname state
   const [isMeetingRecording, setIsMeetingRecording] = useState(false);
@@ -280,12 +264,10 @@ export default function ChatScreen() {
   }, []);
 
   // tRPC mutations
-  const chatMutation = trpc.higgins.chat.useMutation();
   const transcribeMutation = trpc.higgins.transcribe.useMutation();
   const transcribeMeetingMutation = trpc.higgins.transcribeMeeting.useMutation();
   const generatePdfMutation = trpc.higgins.generatePdf.useMutation();
   const exportChatMutation = trpc.higgins.exportChat.useMutation();
-  const activateAgentMutation = trpc.higgins.activateAgent.useMutation();
   const speakMutation = trpc.higgins.speak.useMutation();
   const uploadPdfMutation = trpc.higgins.uploadPdf.useMutation();
 
@@ -444,15 +426,79 @@ export default function ChatScreen() {
 
   // ─── Persistente chat opslag ──────────────────────────────────────────────
   const saveMessages = useCallback(async (msgs: Message[]) => {
+    if (!sessionOwner) return;
     try {
       // Sla de laatste 50 berichten op (zonder het initiële welkomstbericht)
       const toSave = msgs.slice(-50).map(m => ({
         ...m,
         timestamp: m.timestamp.toISOString(),
       }));
-      await AsyncStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(toSave));
+      await AsyncStorage.setItem(commandChatStorageKey(sessionOwner), JSON.stringify(toSave));
     } catch (_) {}
-  }, []);
+  }, [sessionOwner]);
+
+  // The journal also restores replies/receipts after relaunch. Stable message IDs
+  // replace an acceptance reply with its result; they never append duplicate bubbles.
+  useEffect(() => {
+    if (!chatReady || messagesOwner !== sessionOwner || commandRecords.length === 0) return;
+    setMessages(previous => {
+      const next = [...previous];
+      const upsert = (message: Message) => {
+        const index = next.findIndex(item => item.id === message.id);
+        if (index < 0) next.push(message); else next[index] = { ...next[index], ...message };
+      };
+      for (const record of commandRecords) {
+        upsert({ id: record.requestId, requestId: record.requestId, role: "user", content: record.displayText,
+          timestamp: new Date(record.createdAt), type: "text", status: record.state === "queued" ? "queued" : "sent" });
+        if (record.response) upsert({ id: `${record.requestId}_reply`, requestId: record.requestId,
+          role: "assistant", content: record.response.reply, timestamp: new Date(record.createdAt + 1), type: "text" });
+      }
+      next.sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
+      void saveMessages(next);
+      historyRef.current = next.filter(item => item.type !== "pdf" && (!item.requestId || commandRecords.some(record => record.requestId === item.requestId && record.state === "completed")))
+        .map(item => ({ role: item.role, content: item.content })).slice(-20);
+      return next;
+    });
+  }, [commandRecords, chatReady, messagesOwner, sessionOwner, saveMessages]);
+
+  const previousCommandStates = useRef(new Map<string, string>());
+  useEffect(() => {
+    for (const record of commandRecords) {
+      if (previousCommandStates.current.get(record.requestId) === "processing" && record.state === "completed" && record.response) {
+        notifyHigginsReply(record.response.reply);
+        autoPlayTTS(record.response.reply, `${record.requestId}_reply`);
+      }
+      previousCommandStates.current.set(record.requestId, record.state);
+    }
+  }, [commandRecords, notifyHigginsReply, autoPlayTTS]);
+
+  // Legacy queue entries have no owner binding. Preserve them and require an
+  // explicit recovery action instead of automatically sending under a different login.
+  const recoverLegacyQueue = useCallback(async () => {
+    if (submissionLock.current) return;
+    submissionLock.current = true;
+    try {
+      for (const item of await getQueue()) {
+        if (!sessionOwner) return;
+        const record = await commandTasks.enqueue({ message: item.text, history: [], userName: userName ?? undefined, language }, item.text, item.id, sessionOwner);
+        await dequeueMessage(item.id); // Only after successful durable transfer.
+        await commandTasks.advance(record.requestId);
+      }
+      setLegacyQueued((await getQueue()).length);
+    } catch (error) { setSubmissionFailure(classifyFailure(error)); }
+    finally { submissionLock.current = false; }
+  }, [userName, language, sessionOwner]);
+
+  const recoverLegacyHistory = useCallback(async () => {
+    try {
+      if (!sessionOwner || (await commandSession()).owner !== sessionOwner) throw new CommandError("auth");
+      const restored = await adoptLegacyChatHistory(AsyncStorage, sessionOwner);
+      if ((await commandSession()).owner !== sessionOwner) return;
+      setMessages(restored.map(message => ({ ...message, timestamp: new Date(message.timestamp) })) as Message[]);
+      setLegacyHistoryAvailable(false);
+      // Old attachments remain readable after this explicit on-device adoption.
+    } catch (error) { setSubmissionFailure(classifyFailure(error)); }
+  }, [sessionOwner]);
 
   // ─── PDF upload handler ───────────────────────────────────────────────────
   const handleUploadPdf = useCallback(async () => {
@@ -537,42 +583,41 @@ export default function ChatScreen() {
     }
   }, [messages, userName, language, uploadPdfMutation, saveMessages, t]);
 
-  // Laad gebruikersnaam en chatgeschiedenis bij opstarten
+  // Owner-bound history only. Unbound legacy history remains untouched on disk.
   useEffect(() => {
+    let active = true;
+    setChatReady(false);
+    setMessages([]);
+    historyRef.current = [];
+    setPendingDelegation(null);
+    setAgentStatuses({});
+    pendingAudioTranscriptRef.current = null;
+    setMessagesOwner(sessionOwner);
     (async () => {
       const storedName = await AsyncStorage.getItem("higgins_user_name");
-      if (storedName) setUserName(storedName);
-
-      // Herstel chatgeschiedenis
+      if (!active) return;
+      setUserName(storedName);
       try {
-        const stored = await AsyncStorage.getItem(CHAT_STORAGE_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored) as Array<Message & { timestamp: string }>;
-          const restored: Message[] = parsed.map(m => ({
-            ...m,
-            timestamp: new Date(m.timestamp),
-          }));
-          if (restored.length > 0) {
-            setMessages(restored);
-            historyRef.current = restored
-              .filter(m => m.type !== "pdf")
-              .map(m => ({ role: m.role, content: m.content }))
-              .slice(-20);
-          } else {
-            setMessages([getInitialMessage(storedName, language)]);
-          }
-        } else {
-          setMessages([getInitialMessage(storedName, language)]);
-        }
-      } catch (_) {
-        setMessages([getInitialMessage(storedName, language)]);
-      }
-
-      if (Platform.OS !== "web") {
-        await requestRecordingPermissionsAsync();
-        await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
-      }
+        const stored = sessionOwner ? await AsyncStorage.getItem(commandChatStorageKey(sessionOwner)) : null;
+        if (!active) return;
+        const parsed = stored ? JSON.parse(stored) as Array<Message & { timestamp: string }> : [];
+        const restored = parsed.map(message => ({ ...message, timestamp: new Date(message.timestamp) }));
+        setMessages(restored.length ? restored : [getInitialMessage(storedName, language)]);
+        historyRef.current = restored.filter(message => message.type !== "pdf")
+          .map(message => ({ role: message.role, content: message.content })).slice(-20);
+      } catch { if (active) setMessages([getInitialMessage(storedName, language)]); }
+      if (active) setChatReady(true);
     })();
+    return () => { active = false; };
+    // A language switch changes copy, not the authenticated conversation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionOwner]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") {
+      void requestRecordingPermissionsAsync();
+      void setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
+    }
   }, []);
 
   // ─── Bouw agent status context voor Higgins ───────────────────────────────
@@ -598,192 +643,79 @@ export default function ChatScreen() {
     additionalTargets?: Array<{ agent: string; department: string; task: string }>;
   } | null>(null);
 
-  // ─── Bevestig een pending delegatie ("Akkoord" knop) ─────────────────────
+  // ─── Bevestig via dezelfde duurzame higgins.chat-route ──────────────────
   const confirmDelegation = useCallback(async () => {
-    if (!pendingDelegation) return;
-    if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    if (!pendingDelegation || submissionLock.current) return;
+    submissionLock.current = true;
     setIsLoading(true);
-
+    setSubmissionFailure(undefined);
     try {
-      // Include audio transcript if it was attached when the delegation was proposed
-      const audioForConfirm = pendingAudioTranscriptRef.current ?? undefined;
-      pendingAudioTranscriptRef.current = null;
-
-      const result = await chatMutation.mutateAsync({
-        message: "__confirm__",
-        history: [],
-        userName: userName ?? undefined,
-        language,
+      const record = await commandTasks.enqueue({
+        message: "__confirm__", history: [], userName: userName ?? undefined, language,
         confirmDelegation: {
           targetAgent: pendingDelegation.targetAgent,
           taskDescription: pendingDelegation.taskDescription,
-          additionalTargets: pendingDelegation.additionalTargets?.map(t => ({ agent: t.agent, task: t.task })),
-          audioTranscript: audioForConfirm,
+          additionalTargets: pendingDelegation.additionalTargets?.map(target => ({ agent: target.agent, task: target.task })),
+          audioTranscript: pendingAudioTranscriptRef.current ?? undefined,
         },
-      });
+      }, `Akkoord: ${pendingDelegation.targetAgent} — ${pendingDelegation.taskDescription}`, undefined, sessionOwner);
+      // Persistence succeeded; retries/relaunch must reuse this record, not a new confirmation.
+      setPendingDelegation(null);
+      pendingAudioTranscriptRef.current = null;
+      await commandTasks.advance(record.requestId);
+    } catch (error) { setSubmissionFailure(classifyFailure(error)); }
+    finally { submissionLock.current = false; setIsLoading(false); }
+  }, [pendingDelegation, userName, language, sessionOwner]);
 
-      const assistantMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: result.reply,
-        timestamp: new Date(),
-        type: "text",
-      };
-
-      // Update agent status if delegation succeeded
-      if ((result as any).delegation) {
-        setAgentStatuses(prev => ({
-          ...prev,
-          [pendingDelegation.targetAgent]: {
-            status: "busy",
-            task: pendingDelegation.taskDescription.substring(0, 60),
-            taskId: (result as any).delegation.taskId,
-          },
-        }));
-      }
-
-      if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setMessages(prev => {
-        const updated = [...prev, assistantMsg];
-        saveMessages(updated);
-        return updated;
-      });
-      notifyHigginsReply(result.reply);
-    } catch (_) {
-      // silently fail — user can retry
-    }
-
-    setPendingDelegation(null);
-    setIsLoading(false);
-    setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
-  }, [pendingDelegation, chatMutation, userName, language, saveMessages, notifyHigginsReply]);
-
-  // ─── Wijs een pending delegatie af ──────────────────────────────────────
   const rejectDelegation = useCallback(() => {
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setPendingDelegation(null);
+    setPendingDelegation(null); // Rejects a local proposal, not a running cloud task.
   }, []);
 
-  // ─── Stuur bericht naar Higgins (server doet nu alle routing) ──────────
+  // ─── Bestaand chatcontract: durable request -> receipt -> status/result ──
   const sendMessage = useCallback(async (textOverride?: string) => {
     const text = (textOverride ?? input).trim();
-    if (!text || isLoading) return;
-
-    if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-
-    const hasAudioAttached = !!pendingAudioTranscriptRef.current;
-    const userMsg: Message = {
-      id: Date.now().toString(),
-      role: "user",
-      content: text,
-      timestamp: new Date(),
-      type: "text",
-      audioAttached: hasAudioAttached || undefined,
-    };
-
-    const newMessages = [...messages, userMsg];
-    setMessages(newMessages);
-    setInput("");
+    if (!text || submissionLock.current || !chatReady || !sessionOwner || messagesOwner !== sessionOwner) return;
+    submissionLock.current = true;
     setIsLoading(true);
-    setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
-
-    const history: Array<{ role: "user" | "assistant"; content: string }> = historyRef.current.slice(-10);
-
+    setSubmissionFailure(undefined);
+    if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
-      // ── Offline check: queue if no connectivity ──────────────────────────
-      const online = await isOnline();
-      if (!online) {
-        // Mark message as queued and save
-        const queuedMsg: Message = { ...userMsg, status: "queued" };
-        const queuedMessages = [...messages, queuedMsg];
-        setMessages(queuedMessages);
-        await saveMessages(queuedMessages);
-        await enqueueMessage(text);
-        setIsLoading(false);
-        if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-        return;
-      }
-
-      // ── Alle routing gebeurt nu server-side via de command router ────────────
       const agentContext = buildAgentContext();
-      const messageWithContext = agentContext ? text + agentContext : text;
-
-      // Consume pending audio transcript if available
-      const audioTranscript = pendingAudioTranscriptRef.current ?? undefined;
+      const audioTranscript = pendingAudioTranscriptRef.current;
+      // The current public CC contract has no top-level audioTranscript field.
+      const audioContext = audioTranscript && audioTranscript !== text ? `\n\nBijgevoegde spraaktranscriptie:\n${audioTranscript}` : "";
+      const record = await commandTasks.enqueue({
+        message: text + agentContext + audioContext,
+        history: historyRef.current.slice(-10).map(turn => ({ role: turn.role, content: String(turn.content).slice(0, 8000) })),
+        userName: userName ?? undefined, language,
+      }, text, undefined, sessionOwner);
+      // Input is cleared only after durable local persistence, never on auth/storage failure.
+      setInput("");
       pendingAudioTranscriptRef.current = null;
-
-      const result = await chatMutation.mutateAsync({
-        message: messageWithContext,
-        history: history.map(h => ({ role: h.role, content: String(h.content) })),
-        userName: userName ?? undefined,
-        language,
-        audioTranscript,
-      });
-
-      historyRef.current = [
-        ...historyRef.current,
-        { role: "user" as const, content: text },
-        { role: "assistant" as const, content: result.reply },
-      ].slice(-20);
-
-      const assistantMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: result.reply,
-        timestamp: new Date(),
-        type: "text",
-      };
-
-      // ── Handle direct delegation (server already activated the agent) ──
-      if ((result as any).delegation) {
-        const del = (result as any).delegation;
-        setAgentStatuses(prev => ({
-          ...prev,
-          [del.agent]: {
-            status: "busy",
-            task: text.substring(0, 60) + (text.length > 60 ? "..." : ""),
-            taskId: del.taskId,
-          },
-        }));
-        if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      } else if ((result as any).pendingDelegation) {
-        // ── Handle pending delegation (needs user confirmation) ──────────
-        const pd = (result as any).pendingDelegation;
-        setPendingDelegation({
-          targetAgent: pd.targetAgent,
-          targetDepartment: pd.targetDepartment,
-          taskDescription: pd.taskDescription,
-          confidence: pd.confidence,
-          msgId: assistantMsg.id,
-          additionalTargets: pd.additionalTargets ?? [],
-        });
-        if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      } else {
-        if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      const outcome = await commandTasks.advance(record.requestId);
+      const result = outcome.response;
+      if (result?.delegation && outcome.state === "processing") {
+        setAgentStatuses(previous => ({ ...previous, [result.delegation!.agent]: {
+          status: "busy", task: text.slice(0, 60), taskId: result.delegation!.taskId,
+        } }));
       }
-
-      const updatedMessages = [...newMessages, assistantMsg];
-      setMessages(updatedMessages);
-      await saveMessages(updatedMessages);
-      notifyHigginsReply(result.reply);
-      // Auto-play TTS if enabled
-      autoPlayTTS(result.reply, assistantMsg.id);
-    } catch (error) {
-      const errorMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: t.chat.errorGeneric || "Mijn excuses, ik kon uw bericht niet verwerken. Probeert u het nogmaals.",
-        timestamp: new Date(),
-        type: "text",
-      };
-      const updatedMessages = [...newMessages, errorMsg];
-      setMessages(updatedMessages);
-      await saveMessages(updatedMessages);
+      if (result?.pendingDelegation) {
+        const proposal = result.pendingDelegation;
+        setPendingDelegation({ ...proposal, msgId: `${record.requestId}_reply`,
+          additionalTargets: proposal.additionalTargets?.map(target => ({ ...target, department: target.department ?? "" })) });
+      }
+      if (result && outcome.state === "completed") {
+        notifyHigginsReply(result.reply);
+        autoPlayTTS(result.reply, `${record.requestId}_reply`);
+      }
+    } catch (error) { setSubmissionFailure(classifyFailure(error)); }
+    finally {
+      submissionLock.current = false;
+      setIsLoading(false);
+      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
     }
-
-    setIsLoading(false);
-    setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
-  }, [input, isLoading, userName, chatMutation, activateAgentMutation, messages, language, saveMessages, notifyHigginsReply]);
+  }, [input, chatReady, sessionOwner, messagesOwner, userName, language, notifyHigginsReply, autoPlayTTS]);
 
   // ─── PDF genereren van het laatste Higgins antwoord ───────────────────────
   const handleGeneratePdf = useCallback(async () => {
@@ -973,73 +905,8 @@ export default function ChatScreen() {
   const sendSummaryToChat = useCallback(async () => {
     if (!meetingResult) return;
     setShowMeetingModal(false);
-
-    // S3 fix: Route the meeting summary through the command router as a user message
-    // so Higgins can intelligently determine if action items need delegation
-    const commandMessage = `Hier is de samenvatting van mijn vergadering. Analyseer de actiepunten en bepaal of er taken gedelegeerd moeten worden aan het team:\n\n${meetingResult.summary}`;
-
-    // Add the summary as a user message first
-    const userMsg: Message = {
-      id: Date.now().toString(),
-      role: "user",
-      content: `📋 Vergadering samenvatting:\n\n${meetingResult.summary}`,
-      timestamp: new Date(),
-      type: "text",
-    };
-    const withUser = [...messages, userMsg];
-    setMessages(withUser);
-    setIsLoading(true);
-
-    try {
-      // Send through the command router — Higgins will analyze and potentially delegate
-      const result = await chatMutation.mutateAsync({
-        message: commandMessage,
-        userName: userName ?? undefined,
-        language,
-        history: withUser.slice(-10).map(m => ({ role: m.role, content: m.content })),
-      });
-
-      const assistantMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: result.reply,
-        timestamp: new Date(),
-        type: "text",
-        delegationTaskId: (result as any).delegation?.taskId,
-        assignedAgent: (result as any).delegation?.agent,
-      };
-      const updatedMessages = [...withUser, assistantMsg];
-      setMessages(updatedMessages);
-      await saveMessages(updatedMessages);
-
-      // Handle pending delegation (low confidence) from meeting summary
-      if ((result as any).pendingDelegation) {
-        const pd = (result as any).pendingDelegation;
-        setPendingDelegation({
-          targetAgent: pd.targetAgent,
-          targetDepartment: pd.targetDepartment,
-          taskDescription: pd.taskDescription,
-          confidence: pd.confidence,
-          msgId: assistantMsg.id,
-          additionalTargets: pd.additionalTargets ?? [],
-        });
-      }
-    } catch (_) {
-      const errorMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        role: "assistant",
-        content: "Mijn excuses, ik kon de vergaderingsamenvatting niet verwerken. De samenvatting is wel opgeslagen in de chat.",
-        timestamp: new Date(),
-        type: "text",
-      };
-      const updatedMessages = [...withUser, errorMsg];
-      setMessages(updatedMessages);
-      await saveMessages(updatedMessages);
-    }
-
-    setIsLoading(false);
-    setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
-  }, [meetingResult, messages, saveMessages, chatMutation, userName, language]);
+    await sendMessage(`Hier is de samenvatting van mijn vergadering. Analyseer de actiepunten en bepaal of er taken gedelegeerd moeten worden aan het team:\n\n${meetingResult.summary}`);
+  }, [meetingResult, sendMessage]);
 
   const formatTime = (date: Date) =>
     date.toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
@@ -1059,37 +926,6 @@ export default function ChatScreen() {
   // ─── PDF kaart component ──────────────────────────────────────────────────
   const PdfCard = ({ msg }: { msg: Message }) => {
     const [isOpening, setIsOpening] = useState(false);
-    const [taskStatus, setTaskStatus] = useState<"running" | "stopped" | "error" | null>(
-      msg.delegationTaskId ? "running" : null
-    );
-    const [taskResult, setTaskResult] = useState<string | null>(null);
-    const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-    // Poll agent taakstatus elke 5 seconden totdat voltooid
-    useEffect(() => {
-      if (!msg.delegationTaskId || taskStatus === "stopped" || taskStatus === "error") return;
-      const poll = async () => {
-        try {
-          const res = await fetch(
-            `${getApiBaseUrl()}/api/trpc/higgins.getTaskStatus?input=${encodeURIComponent(JSON.stringify({ json: { taskId: msg.delegationTaskId, language, userName: userName ?? undefined } }))}`
-          );
-          if (!res.ok) return;
-          const data = await res.json() as { result?: { data?: { json?: { agentStatus: string; lastMessage?: string } } } };
-          const status = data?.result?.data?.json?.agentStatus;
-          const lastMsg = data?.result?.data?.json?.lastMessage;
-          if (status === "stopped" || status === "error") {
-            setTaskStatus(status as "stopped" | "error");
-            if (lastMsg) setTaskResult(lastMsg);
-            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-          }
-        } catch (_) { /* stil falen */ }
-      };
-      poll();
-      pollIntervalRef.current = setInterval(poll, 5000);
-      return () => { if (pollIntervalRef.current) clearInterval(pollIntervalRef.current); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [msg.delegationTaskId]);
-
     const handleOpen = async () => {
       if (!msg.pdfUrl) return;
       if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -1126,28 +962,15 @@ export default function ChatScreen() {
         {!!msg.content && (
           <Text style={styles.pdfCaption} numberOfLines={3}>{msg.content}</Text>
         )}
-        {/* Analyse-indicator: agent is actief bezig */}
-        {!!msg.delegationTaskId && taskStatus === "running" && (
-          <View style={styles.pdfAnalysingBadge}>
-            <ActivityIndicator size="small" color="#0891b2" style={{ marginRight: 6 }} />
-            <Text style={styles.pdfAnalysingText}>
-              {msg.assignedAgent ? `${msg.assignedAgent} analyseert uw document…` : "Higgins analyseert uw document…"}
-            </Text>
-          </View>
-        )}
-        {/* Delegatie badge: voltooid */}
-        {!!msg.assignedAgent && taskStatus !== "running" && (
-          <View style={[styles.pdfDelegationBadge, taskStatus === "error" && { backgroundColor: "#FEF2F2", borderColor: "#FECACA" }]}>
-            <Text style={[styles.pdfDelegationText, taskStatus === "error" && { color: "#DC2626" }]}>
-              {taskStatus === "stopped" ? `✅ ${msg.assignedAgent} heeft de analyse voltooid` :
-               taskStatus === "error" ? `⚠️ ${msg.assignedAgent} heeft een fout gemeld` :
-               `⚡ ${msg.assignedAgent} is geactiveerd`}
-            </Text>
-          </View>
-        )}
-        {/* Resultaat van de analyse (eerste 200 tekens) */}
-        {!!taskResult && taskStatus === "stopped" && (
-          <Text style={styles.pdfTaskResult} numberOfLines={4}>{taskResult}</Text>
+        {!!msg.delegationTaskId && (
+          <DelegationTracker taskId={msg.delegationTaskId} agentName={msg.assignedAgent ?? "Higgins"} language={language}
+            onComplete={(_status, result) => {
+              setMessages(previous => {
+                const updated = previous.map(item => item.id === msg.id ? { ...item,
+                  content: item.content + (result ? `\n\n${result}` : ""), delegationTaskId: undefined } : item);
+                void saveMessages(updated); return updated;
+              });
+            }} />
         )}
         {/* Open knop */}
         <Pressable
@@ -1167,6 +990,7 @@ export default function ChatScreen() {
   // ─── Render bericht ───────────────────────────────────────────────────────
   const renderMessage = ({ item }: { item: Message }) => {
     const isUser = item.role === "user";
+    const command = commandRecords.find(record => record.requestId === item.requestId);
 
     if (item.type === "pdf") {
       return (
@@ -1202,6 +1026,10 @@ export default function ChatScreen() {
           <Text style={[styles.bubbleText, isUser && styles.bubbleTextUser]}>
             {item.content}
           </Text>
+          {command && (!isUser || !command.response) && (
+            <CommandTaskStatus record={command} language={language}
+              onReconnect={() => { void commandTasks.advance(command.requestId, true).catch(error => setSubmissionFailure(classifyFailure(error))); }} />
+          )}
           {/* Delegation result tracker — polls and shows agent result inline */}
           {!isUser && !!item.delegationTaskId && !!item.assignedAgent && (
             <DelegationTracker
@@ -1399,10 +1227,26 @@ export default function ChatScreen() {
           )}
         </View>
 
+        {(submissionFailure || commandFailure) && (
+          <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
+            <CommandTaskStatus record={{ state: "blocked", failure: submissionFailure || commandFailure }} language={language}
+              onReconnect={() => { setSubmissionFailure(undefined); void reconnect(); }} />
+          </View>
+        )}
+        {legacyQueued > 0 && (
+          <Pressable accessibilityRole="button" onPress={recoverLegacyQueue} style={{ minHeight: 44, paddingHorizontal: 16, justifyContent: "center" }}>
+            <Text style={{ color: C.amber, fontSize: 12 }}>{language === "de" ? "Alte gespeicherte Nachrichten wiederaufnehmen" : language === "en" ? "Resume old saved messages" : "Oude opgeslagen berichten hervatten"} ({legacyQueued})</Text>
+          </Pressable>
+        )}
+        {sessionOwner && legacyHistoryAvailable && (
+          <Pressable accessibilityRole="button" onPress={recoverLegacyHistory} style={{ minHeight: 44, paddingHorizontal: 16, justifyContent: "center" }}>
+            <Text style={{ color: C.amber, fontSize: 12 }}>{language === "de" ? "Alten lokalen Chat für dieses Konto übernehmen" : language === "en" ? "Adopt old local chat for this account" : "Oude lokale chat overnemen voor dit account"}</Text>
+          </Pressable>
+        )}
         {/* Messages */}
         <FlatList
           ref={listRef}
-          data={messages}
+          data={messagesOwner === sessionOwner ? messages : []}
           keyExtractor={(item) => item.id}
           renderItem={renderMessage}
           contentContainerStyle={styles.messageList}

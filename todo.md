@@ -453,3 +453,24 @@
 - [x] Reduced-motion touchtest op dezelfde vijf formaten geslaagd; swipe-scroll sluit de Tower niet; zichtbare Higgins-actie en longpress vullen alleen de chatopdracht in zonder verzending. Landscape 844×390 en beperkt chatvenster 390×420 passen zonder overflow.
 - [x] 73 tests geslaagd, 1 overgeslagen; TypeScript 0 fouten; web- en serverbuild groen.
 - [ ] Herstelcheckpoint opslaan en productie-uitrol afzonderlijk controleren. Geen fysieke iPhone/iPad/Safari-certificering geclaimd.
+
+## 12 december: bestaand native chatcontract — alleen lokale bron
+- [x] Chat/status naar exact geautoriseerde MC-origin via bestaande `higgins.chat` / `higgins.getTaskStatus`; geen nieuwe route/backend of transportfallback.
+- [x] RequestId vóór send duurzaam bewaren; veilige bevestigingsreplay behoudt ID; bekende taskId alleen GET. Gewone onzekere POST blijft geblokkeerd wegens ontbrekend compact-receipt.
+- [x] Echte deviceheader gescheiden van app-Bearer; geen uitgegeven sessie fabriceren. Geschiedenis/outbox lokaal per eigenaar, met expliciete legacy-adoptie en behoud van bijlagemetadata.
+- [x] Ontvangen/verwerking/voltooid en auth-, timeout-, providerfouten eerlijk tonen; geen servercancel claimen. Immutable snapshots herstellen de gevonden React-Compiler-statusbug.
+- [x] Bijlagen, Tower en agentconfirmatie behouden; 46 nieuwe offline contract-/component-/authtests en 49 relevante bestaande regressies geslaagd; `pnpm check` exit 0. Laatste reconnectdefect aantoonbaar rood vóór en groen na de centrale orphaned-send-blokkade.
+- [x] Stabiele Chromium-touchcontrole: 8 checks, 4 schermformaten, geen paginafouten of echte externe API-verzoeken. Alleen synthetische externe engine-/authantwoorden; geen native PASS.
+- [x] Definitieve bron opnieuw gevalideerd: Expo-webbuild exit 0; verse Chromium-touchcontrole opnieuw 8 checks geslaagd. Bronhashes, gewijzigde bestanden en fysieke acceptatiegrenzen vastgelegd in het opleverrapport.
+- [ ] BLOCKED: echte MC-passkeyuitgifte en geverifieerde MC-ownerbridge. De lokale adapter leest alleen een genormaliseerd sessierecord; status geeft geen ownerId; geen registratie-/refreshflow toegevoegd.
+- [ ] BLOCKED: fysieke iPhone/login/signing/APNs, echte Forge HTTP 412 en keyrotatie. Geen device, echte engine of credentialrotatie uitgevoerd in deze clienttaak.
+- Oorspronkelijke lokale opdracht verbood commit/push/checkpoint/publicatie; dit is voor bronpublicatie expliciet vervangen door Franks nieuwe opdracht om 13:47–13:49. Provider-, credential- en devicegrenzen blijven gelden.
+
+## 12 december: bestaand webadres herstellen en GitHub bijwerken
+- [x] Nieuwe opdracht van Frank: app opent niet; publicatie herstellen en alle geteste verbeteringen ook naar de bestaande GitHub-apprepository.
+- [x] Oorzaak live uitval in echte browser vastgesteld: `Website hosting is currently offline`; preview en beide devservers HTTP 200. Geen appherbouw of SDK-upgrade op basis van deze hostingfout.
+- [x] GitHub geautoriseerd en bestaande apprepository `frankverkerk-maker/higgins-mc-app` geïdentificeerd; geen nieuwe repository of gewijzigde zichtbaarheid.
+- [x] Productie-serverbuild aanvullend geslaagd; bestaande 95 tests, TypeScript, webbuild en 8 geïsoleerde Chromium-checks blijven groen.
+- [ ] Gevalideerde bestaande bron als canonieke checkpoint opslaan en expliciete publicatie uitvoeren.
+- [ ] Live publicatie-uitkomst en werkelijk openen controleren; hosting-/accountblokkades niet als opgelost presenteren.
+- [ ] Geteste bron veilig naar de bestaande GitHub-repository sturen zonder force-push of geschiedenisverlies.
