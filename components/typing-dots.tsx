@@ -1,16 +1,19 @@
 import { useEffect, useRef } from "react";
 import { Animated, View, StyleSheet, Easing } from "react-native";
+import { useSystemReducedMotion } from "@/hooks/use-system-reduced-motion";
 
 /**
  * WhatsApp-style "typing" indicator: three dots that pulse in sequence.
  * Purely presentational; mount it while waiting for a reply.
  */
 export function TypingDots({ color = "#00D4D4" }: { color?: string }) {
+  const reducedMotion = useSystemReducedMotion();
   const d1 = useRef(new Animated.Value(0.3)).current;
   const d2 = useRef(new Animated.Value(0.3)).current;
   const d3 = useRef(new Animated.Value(0.3)).current;
 
   useEffect(() => {
+    if (reducedMotion) return;
     const makeAnim = (val: Animated.Value, delay: number) =>
       Animated.loop(
         Animated.sequence([
@@ -32,13 +35,13 @@ export function TypingDots({ color = "#00D4D4" }: { color?: string }) {
       a2.stop();
       a3.stop();
     };
-  }, [d1, d2, d3]);
+  }, [d1, d2, d3, reducedMotion]);
 
   return (
     <View style={styles.row}>
-      <Animated.View style={[styles.dot, { backgroundColor: color, opacity: d1, transform: [{ scale: d1 }] }]} />
-      <Animated.View style={[styles.dot, { backgroundColor: color, opacity: d2, transform: [{ scale: d2 }] }]} />
-      <Animated.View style={[styles.dot, { backgroundColor: color, opacity: d3, transform: [{ scale: d3 }] }]} />
+      <Animated.View style={[styles.dot, { backgroundColor: color, opacity: reducedMotion ? 0.8 : d1, transform: [{ scale: reducedMotion ? 1 : d1 }] }]} />
+      <Animated.View style={[styles.dot, { backgroundColor: color, opacity: reducedMotion ? 0.8 : d2, transform: [{ scale: reducedMotion ? 1 : d2 }] }]} />
+      <Animated.View style={[styles.dot, { backgroundColor: color, opacity: reducedMotion ? 0.8 : d3, transform: [{ scale: reducedMotion ? 1 : d3 }] }]} />
     </View>
   );
 }

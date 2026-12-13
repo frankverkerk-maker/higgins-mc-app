@@ -7,6 +7,8 @@ import { View, Text, Pressable, StyleSheet, Platform } from "react-native";
 import { createAudioPlayer, setAudioModeAsync } from "expo-audio";
 import type { AudioPlayer } from "expo-audio";
 import { VoiceWaveform } from "./voice-waveform";
+import { getAuthGeneration, subscribeAuthChanges } from "@/lib/_core/auth";
+import { mcDeviceSessions } from "@/lib/mc-device-session-runtime";
 
 // Design tokens (match chat.tsx)
 const C = {
@@ -47,23 +49,37 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels, isActive
   const playerRef = useRef<AudioPlayer | null>(null);
   const generation = useRef(0);
   const mounted = useRef(true);
+  const access = useRef({ auth: getAuthGeneration(), mc: mcDeviceSessions.getSessionEpoch() });
+  const canPlay = useCallback(() => mounted.current && access.current.auth === getAuthGeneration() &&
+    access.current.mc === mcDeviceSessions.getSessionEpoch() && (!isActive || isActive()), [isActive]);
+  const stopLocal = useCallback(() => {
+    generation.current++;
+    if (playerRef.current) {
+      try { playerRef.current.pause(); } catch (_) {}
+      try { playerRef.current.remove(); } catch (_) {}
+      playerRef.current = null;
+    }
+    setIsPlaying(false);
+    setShowTranscript(false);
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
+    access.current = { auth: getAuthGeneration(), mc: mcDeviceSessions.getSessionEpoch() };
+    const unsubscribeAuth = subscribeAuthChanges(stopLocal);
+    const unsubscribeMc = mcDeviceSessions.subscribeSessionChanges(stopLocal);
     return () => {
       mounted.current = false;
-      generation.current++;
-      if (playerRef.current) {
-        try { playerRef.current.remove(); } catch (_) {}
-        playerRef.current = null;
-      }
+      unsubscribeAuth(); unsubscribeMc();
+      stopLocal();
     };
-  }, [audioUri]);
+  }, [audioUri, stopLocal]);
+  useEffect(() => { if (isActive && !isActive()) stopLocal(); }, [isActive, stopLocal]);
 
   const togglePlayback = useCallback(async () => {
-    if (isActive && !isActive()) return;
+    if (!canPlay()) return;
     const request = ++generation.current;
-    const current = () => mounted.current && generation.current === request && (!isActive || isActive());
+    const current = () => canPlay() && generation.current === request;
     if (isPlaying && playerRef.current) {
       try { playerRef.current.pause(); } catch (_) {}
       setIsPlaying(false);
@@ -95,7 +111,7 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels, isActive
     } catch (_) {
       if (current()) setIsPlaying(false);
     }
-  }, [isPlaying, audioUri, isActive]);
+  }, [isPlaying, audioUri, canPlay]);
 
   return (
     <View style={styles.container}>
@@ -135,7 +151,7 @@ export function VoiceMemoCard({ audioUri, duration, transcript, labels, isActive
       {/* Transcript toggle */}
       {transcript && (
         <Pressable
-          onPress={() => setShowTranscript(!showTranscript)}
+          onPress={() => { if (canPlay()) setShowTranscript(!showTranscript); }}
           accessibilityRole="button"
           accessibilityLabel={labels.voiceMemoTranscript}
           style={({ pressed }) => [styles.transcriptToggle, pressed && { opacity: 0.7 }]}
@@ -209,6 +225,9 @@ const styles = StyleSheet.create({
     fontFamily: FONT,
   },
   transcriptToggle: {
+    minHeight: 44,
+    minWidth: 44,
+    justifyContent: "center",
     paddingVertical: 2,
   },
   transcriptToggleText: {

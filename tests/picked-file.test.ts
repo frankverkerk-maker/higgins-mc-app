@@ -46,3 +46,37 @@ describe("picked file platform boundary", () => {
       { platform: "android", readNative: async () => "" })).rejects.toThrow("FILE_SIZE_INVALID");
   });
 });
+
+describe("native canonical base64 and exact decoded byte limits", () => {
+  it.each([
+    ["YQ==", 1], ["YWI=", 2], ["YWJj", 3],
+  ] as const)("accepts canonical %s at exact cap %i", async (base64, maxBytes) => {
+    await expect(readPickedFileBase64({ uri: "file:///synthetic", size: maxBytes },
+      { platform: "ios", readNative: async () => base64, maxBytes })).resolves.toBe(base64);
+  });
+
+  it.each([1, 2, 3, 4, 5, 6])("checks decoded bytes below/at/above cap %i independently of declared size", async maxBytes => {
+    for (const length of [maxBytes - 1, maxBytes, maxBytes + 1].filter(value => value > 0)) {
+      const base64 = Buffer.alloc(length, 97).toString("base64");
+      const result = readPickedFileBase64({ uri: "file:///synthetic" },
+        { platform: "android", readNative: async () => base64, maxBytes });
+      if (length <= maxBytes) await expect(result).resolves.toBe(base64);
+      else await expect(result).rejects.toThrow("FILE_SIZE_INVALID");
+    }
+  });
+
+  it("accepts the existing 10 MiB cap including two padding characters", async () => {
+    const maxBytes = 10 * 1024 * 1024;
+    const base64 = Buffer.alloc(maxBytes, 97).toString("base64");
+    await expect(readPickedFileBase64({ uri: "file:///synthetic", size: maxBytes },
+      { platform: "ios", readNative: async () => base64 })).resolves.toBe(base64);
+  });
+
+  it.each([
+    "YQ", "YQ=", "YQ===", "YQ==\n", " YQ==", "Y Q==", "YQ-_", "====", "Y=Q=", "!Q==",
+    "YR==", "YWJ=", "YWJj=", "YQ==YQ==",
+  ])("rejects non-canonical encoding %j before accepting native contents", async base64 => {
+    await expect(readPickedFileBase64({ uri: "file:///synthetic" },
+      { platform: "ios", readNative: async () => base64, maxBytes: 100 })).rejects.toThrow("FILE_SIZE_INVALID");
+  });
+});

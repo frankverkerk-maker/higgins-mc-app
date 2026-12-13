@@ -1,7 +1,7 @@
 import { COOKIE_NAME, ONE_YEAR_MS } from "../../shared/const.js";
 import type { Express, Request, Response } from "express";
 import { getUserByOpenId, upsertUser } from "../db";
-import { getSessionCookieOptions } from "./cookies";
+import { clearLegacySessionCookie, clearSessionCookies, getSessionCookieOptions } from "./cookies";
 import { sdk } from "./sdk";
 import { ENV } from "./env";
 import { browserVerifier, callbackContext, clearBrowserTransaction, consumeTransaction, issueTransaction, NATIVE_CALLBACK, setBrowserTransaction } from "./oauth-transaction";
@@ -118,6 +118,7 @@ export function registerOAuthRoutes(app: Express) {
       await syncUser(userInfo);
       const sessionToken = await sdk.createSessionToken(userInfo.openId!, { name: userInfo.name || "", expiresInMs: ONE_YEAR_MS });
       if (transaction.cancelled || transaction.expiresAt <= Date.now()) throw new Error("CC_OAUTH_CANCELLED");
+      clearLegacySessionCookie(req, res);
       res.cookie(COOKIE_NAME, sessionToken, { ...getSessionCookieOptions(req), maxAge: ONE_YEAR_MS });
       res.redirect(302, returnTo);
     } catch {
@@ -149,8 +150,7 @@ export function registerOAuthRoutes(app: Express) {
 
   app.post("/api/auth/logout", (req: Request, res: Response) => {
     try { clearBrowserTransaction(req, res, callbackContext(req).origin); } catch { /* No allowed browser transaction. */ }
-    const cookieOptions = getSessionCookieOptions(req);
-    res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+    clearSessionCookies(req, res);
     res.json({ success: true });
   });
 
@@ -183,6 +183,7 @@ export function registerOAuthRoutes(app: Express) {
 
       // Set cookie for this domain (3000-xxx)
       const cookieOptions = getSessionCookieOptions(req);
+      clearLegacySessionCookie(req, res);
       res.cookie(COOKIE_NAME, token, { ...cookieOptions, maxAge: ONE_YEAR_MS });
 
       res.json({ success: true, user: buildUserResponse(user) });

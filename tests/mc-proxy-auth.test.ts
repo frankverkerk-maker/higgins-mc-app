@@ -202,3 +202,144 @@ describe("MC proxy fails closed, without a second engine or fabricated auth", ()
     expect(push.sendExpoPushNotifications).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("server boundary regressions: recovery, contracts and budgets", () => {
+  async function open() {
+    fetcher.mockImplementation(async () => json({}, 503));
+    for (let i = 0; i < 3; i++) await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    const failedAt = mod.getCircuitBreakerStatus().lastFailureTime;
+    vi.spyOn(Date, "now").mockReturnValue(failedAt + 30_001);
+    fetcher.mockClear();
+  }
+  it.each([{}, { result: {} }, { result: { data: "malformed" } }, { result: { data: {} } },
+    { result: { data: { json: {}, meta: "malformed" } } },
+    { result: { data: { json: {}, meta: { values: "malformed" } } } },
+  ])("rejects malformed HTTP200 envelopes without recording success: %j", async payload => {
+    fetcher.mockImplementation(async () => json(payload));
+    await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", message: "MC_CLOUD_UNAVAILABLE" });
+    expect(mod.getCircuitBreakerStatus().failureCount).toBe(1);
+  });
+  it("reserves exactly one HALF_OPEN read and requires two sequential successes", async () => {
+    await open();
+    let release!: (response: Response) => void;
+    fetcher.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const probe = caller().getBuilding({});
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await Promise.all(Array.from({ length: 8 }, () => expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" })));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    release(wire({ recovered: 1 }));
+    await probe;
+    expect(mod.getCircuitBreakerStatus().state).toBe("HALF_OPEN");
+    fetcher.mockImplementation(async () => wire({ recovered: 2 }));
+    await caller().getBuilding({});
+    expect(mod.getCircuitBreakerStatus().state).toBe("CLOSED");
+  });
+  it("never uses a mutation as the HALF_OPEN probe or verifies its device", async () => {
+    await open();
+    fetcher.mockImplementation(async url => String(url).endsWith("/api/device/status") ? json(status) : wire({ success: true }));
+    await expect(caller({ [header]: token }).chat({ message: "fixture" })).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it.each(["success", "failure"])("fences a late CLOSED-generation %s after sequential recovery", async outcome => {
+    let release!: (response: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const old = caller().getBuilding({});
+    const oldResult = old.then(value => ({ value }), error => ({ error }));
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await open();
+    fetcher.mockImplementation(async () => wire({ recovered: true }));
+    await caller().getBuilding({});
+    await caller().getBuilding({});
+    release(outcome === "success" ? wire({ obsolete: true }) : json({}, 503));
+    await expect(oldResult).resolves.toMatchObject({ error: { code: "SERVICE_UNAVAILABLE" } });
+    expect(mod.getCircuitBreakerStatus()).toMatchObject({ state: "CLOSED", failureCount: 0 });
+  });
+  it("rejects a declared oversized body before JSON deserialization", async () => {
+    fetcher.mockImplementation(async () => new Response('{"result":{"data":{"json":{}}}}', { headers: { "content-length": "90000000" } }));
+    await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+  });
+  it("bounds device-status bytes without reaching a mutation", async () => {
+    fetcher.mockImplementation(async () => new Response(JSON.stringify(status), { headers: { "content-length": "90000000" } }));
+    await expect(caller({ [header]: token }).chat({ message: "fixture" })).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it("bounds concurrent proxy reads and releases capacity after completion", async () => {
+    const releases: ((response: Response) => void)[] = [];
+    fetcher.mockImplementation(() => new Promise(resolve => { releases.push(resolve); }));
+    const pending = Array.from({ length: 50 }, () => caller().getBuilding({}));
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(50));
+    await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "TOO_MANY_REQUESTS" });
+    expect(fetcher).toHaveBeenCalledTimes(50);
+    releases.forEach(resolve => resolve(wire({ fixture: true })));
+    await Promise.all(pending);
+    fetcher.mockImplementation(async () => wire({ fixture: true }));
+    await expect(caller().getBuilding({})).resolves.toEqual({ fixture: true });
+  });
+  it("does not claim a push was sent when the provider returns no accepted tickets", async () => {
+    push.pushTokenStore.set("fixture", { token: "synthetic-no-real-push" });
+    fetcher.mockImplementation(async () => json({}, 503));
+    for (let i = 0; i < 3; i++) await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    await vi.waitFor(() => expect(push.sendExpoPushNotifications).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(JSON.stringify(vi.mocked(console.log).mock.calls)).toContain("failed"));
+    expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain("notification sent");
+  });
+});
+
+describe("late status and sequential recovery fences", () => {
+  async function cooldown() {
+    fetcher.mockImplementation(async () => json({}, 503));
+    for (let i = 0; i < 3; i++) await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    vi.spyOn(Date, "now").mockReturnValue(mod.getCircuitBreakerStatus().lastFailureTime + 30_001);
+  }
+  it("requires consecutive successful probes across a neutral auth rejection", async () => {
+    await cooldown();
+    fetcher.mockImplementation(async () => wire({ recovered: 1 }));
+    await caller().getBuilding({});
+    fetcher.mockImplementation(async () => json({}, 401));
+    await expect(caller({ [header]: token }).morningBrief({})).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(mod.getCircuitBreakerStatus().state).toBe("HALF_OPEN");
+    fetcher.mockImplementation(async () => wire({ recovered: 2 }));
+    await caller().getBuilding({});
+    expect(mod.getCircuitBreakerStatus().state).toBe("HALF_OPEN");
+    await caller().getBuilding({});
+    expect(mod.getCircuitBreakerStatus().state).toBe("CLOSED");
+  });
+  it("never starts a mutation after an old device-status read crosses a circuit generation", async () => {
+    let release!: (response: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const old = caller({ [header]: token }).chat({ message: "fixture", requestId: "synthetic_request_123" });
+    const result = old.then(value => ({ value }), error => ({ error }));
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await cooldown();
+    fetcher.mockImplementation(async () => wire({ recovered: true }));
+    await caller().getBuilding({}); await caller().getBuilding({});
+    release(json(status));
+    await expect(result).resolves.toMatchObject({ error: { code: "SERVICE_UNAVAILABLE" } });
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith("higgins.chat"))).toHaveLength(0);
+    expect(mod.getCircuitBreakerStatus()).toMatchObject({ state: "CLOSED", failureCount: 0 });
+  });
+  it("fails a failed HALF_OPEN probe and permits a new two-success cycle after cooldown", async () => {
+    await cooldown();
+    fetcher.mockImplementation(async () => json({}, 503));
+    await expect(caller().getBuilding({})).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    expect(mod.getCircuitBreakerStatus().state).toBe("OPEN");
+    vi.mocked(Date.now).mockReturnValue(mod.getCircuitBreakerStatus().lastFailureTime + 30_001);
+    fetcher.mockImplementation(async () => wire({ recovered: true }));
+    await caller().getBuilding({}); expect(mod.getCircuitBreakerStatus().state).toBe("HALF_OPEN");
+    await caller().getBuilding({}); expect(mod.getCircuitBreakerStatus().state).toBe("CLOSED");
+  });
+  it.each([null, undefined, new Map([["a", 1]]), new Set(["a"]), { date: new Date("2026-01-01"), missing: undefined }])("keeps valid SuperJSON output %j", async value => {
+    fetcher.mockImplementation(async () => wire(value));
+    await expect(caller().getBuilding({})).resolves.toEqual(value);
+  });
+  it("rejects an oversized PDF before any status/provider request but preserves exactly 10 MB including padding", async () => {
+    const size = 10 * 1024 * 1024;
+    const max = Buffer.alloc(size, 0x61).toString("base64");
+    const over = Buffer.alloc(size + 1, 0x61).toString("base64");
+    await expect(caller({ [header]: token }).uploadPdf({ base64: over })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(fetcher).not.toHaveBeenCalled();
+    fetcher.mockImplementation(async url => String(url).endsWith("/api/device/status") ? json(status) : wire({ fixture: true }));
+    await expect(caller({ [header]: token }).uploadPdf({ base64: max })).resolves.toEqual({ fixture: true });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+});

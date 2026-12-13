@@ -1,5 +1,6 @@
 import superjson from "superjson";
 import { z } from "zod";
+import { runOwnerStorageOperation } from "./owner-storage-queue";
 
 // Existing authorised MC service, not the Command Center's app/API origin.
 export const MC_ORIGIN = "https://higgins-dash-bbdpujw2.manus.space";
@@ -19,7 +20,7 @@ export type ChatInput = {
   };
 };
 const chatResponseSchema = z.object({
-  reply: z.string().min(1),
+  reply: z.string().refine(reply => reply.trim().length > 0),
   status: z.enum(["completed", "processing", "failed"]).optional(),
   delegation: z.object({ taskId: z.string().min(1).max(128), agent: z.string() }).optional(),
   pendingDelegation: z.object({
@@ -66,26 +67,39 @@ export function commandChatStorageKey(owner: string): string {
   return `higgins_chat_history_v3:${encodeURIComponent(owner)}`;
 }
 
-export async function adoptLegacyChatHistory(storage: Storage, owner: string) {
+/** Explicit local adoption. A captured lifecycle guard throws when its action expires. */
+export async function adoptLegacyChatHistory(storage: Storage, owner: string, ensureCurrent?: () => void) {
   const destination = commandChatStorageKey(owner);
-  const marker = "@higgins_legacy_chat_owner_v1";
-  const boundOwner = await storage.getItem(marker);
-  if (boundOwner && boundOwner !== owner) throw new CommandError("forbidden");
-  const legacy = JSON.parse(await storage.getItem("higgins_chat_history_v2") ?? "[]");
-  const current = JSON.parse(await storage.getItem(destination) ?? "[]");
-  if (!Array.isArray(legacy) || !Array.isArray(current)) throw new CommandError("storage");
-  // Explicit on-device adoption only. Keep all attachment metadata and the source intact.
-  const storedMessage = z.object({ id: z.string(), timestamp: z.string() }).passthrough();
-  const combined = new Map<string, z.infer<typeof storedMessage>>();
-  for (const value of [...legacy, ...current]) {
-    const parsed = storedMessage.safeParse(value);
-    if (parsed.success) combined.set(parsed.data.id, parsed.data);
-  }
-  const messages = [...combined.values()].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-  await storage.setItem(marker, owner);
-  await storage.setItem(destination, JSON.stringify(messages));
-  await storage.setItem("@higgins_legacy_chat_imported_v1", owner);
-  return messages;
+  // One exclusive read/check/merge/write operation on the exact adapter used by
+  // chat saves and logout. Do not wrap storage in a new adapter: it is the lock key.
+  return runOwnerStorageOperation(storage, async () => {
+    ensureCurrent?.();
+    const marker = "@higgins_legacy_chat_owner_v1";
+    const boundOwner = await storage.getItem(marker);
+    ensureCurrent?.();
+    if (boundOwner && boundOwner !== owner) throw new CommandError("forbidden");
+    const legacy = JSON.parse(await storage.getItem("higgins_chat_history_v2") ?? "[]");
+    ensureCurrent?.();
+    const current = JSON.parse(await storage.getItem(destination) ?? "[]");
+    ensureCurrent?.();
+    if (!Array.isArray(legacy) || !Array.isArray(current)) throw new CommandError("storage");
+    // Keep all attachment metadata, the legacy source and ownership markers intact.
+    const storedMessage = z.object({ id: z.string(), timestamp: z.string() }).passthrough();
+    const combined = new Map<string, z.infer<typeof storedMessage>>();
+    for (const value of [...legacy, ...current]) {
+      const parsed = storedMessage.safeParse(value);
+      if (parsed.success) combined.set(parsed.data.id, parsed.data);
+    }
+    const messages = [...combined.values()].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+    ensureCurrent?.();
+    await storage.setItem(marker, owner);
+    ensureCurrent?.();
+    await storage.setItem(destination, JSON.stringify(messages));
+    ensureCurrent?.();
+    await storage.setItem("@higgins_legacy_chat_imported_v1", owner);
+    ensureCurrent?.();
+    return messages;
+  });
 }
 
 export function unwrapCommandResponse(payload: unknown): unknown {
@@ -179,6 +193,8 @@ export class CommandTaskClient {
   private loaded = false;
   private loading?: Promise<void>;
   private writes: Promise<void> = Promise.resolve();
+  private persistRevision = 0;
+  private persistedRevision = 0;
   private listeners = new Set<(records: CommandRecord[]) => void>();
   private flights = new Map<string, Promise<CommandRecord>>();
   private nextId = 0;
@@ -210,9 +226,11 @@ export class CommandTaskClient {
     return this.snapshot();
   }
   private async persist() {
+    const revision = ++this.persistRevision;
     const data = JSON.stringify(this.records);
     this.writes = this.writes.catch(() => {}).then(() => this.storage.setItem(JOURNAL_KEY, data));
     try { await this.writes; } catch { throw new CommandError("storage"); }
+    this.persistedRevision = Math.max(this.persistedRevision, revision);
     this.emit();
   }
   private assertCurrent(owner: string, started: number) {
@@ -284,7 +302,15 @@ export class CommandTaskClient {
       await this.persist();
       this.assertCurrent(record.owner, started);
     }
-    if (["completed", "failed"].includes(record.state) || (record.state === "blocked" && !retryBlocked)) return record;
+    if (["completed", "failed"].includes(record.state) || (record.state === "blocked" && !retryBlocked)) {
+      // A terminal response may already be in memory when its journal write
+      // failed. Finish that local commit/emit before returning; never replay POST.
+      if (this.persistedRevision < this.persistRevision) {
+        await this.persist();
+        this.assertCurrent(record.owner, started);
+      }
+      return record;
+    }
     // Compact successes have no durable receipt, even after cloud prelookup.
     // A lost normal-chat receipt cannot safely be replayed by this client alone.
     // Confirmed delegations reach the durable replay boundary before execution.

@@ -37,7 +37,7 @@ const C = {
   cyanDim:    "rgba(0,212,212,0.12)",
   cyanBorder: "rgba(0,212,212,0.25)",
   text:       "#E8EDF2",
-  muted:      "#5A6472",
+  muted:      "#8B96A5",
   green:      "#00D4A0",
   greenDim:   "rgba(0,212,160,0.15)",
   red:        "#F87171",
@@ -385,6 +385,9 @@ export default function SettingsScreen() {
             {(["nl", "de", "en"] as Language[]).map((lang, i) => (
               <Pressable
                 key={lang}
+                accessibilityRole="button"
+                accessibilityLabel={LANGUAGE_NAMES[lang]}
+                accessibilityState={{ selected: language === lang }}
                 style={({ pressed }) => [s.row, i > 0 && s.rowBorder, pressed && { opacity: 0.75 }]}
                 onPress={() => { haptic(Haptics.ImpactFeedbackStyle.Medium); setLanguage(lang); }}
               >
@@ -405,7 +408,7 @@ export default function SettingsScreen() {
 
         {/* ── Locatie (weer) ── */}
         <View style={s.section}>
-          <Text style={s.sectionTitle}>LOCATIE WEER</Text>
+          <Text style={s.sectionTitle}>{localText("WEERLOCATIE", "WETTERSTANDORT", "WEATHER LOCATION")}</Text>
           <View style={s.card}>
             <View style={[s.row, { flexDirection: "column", alignItems: "flex-start", gap: 12 }]}>
               <View style={s.rowLeft}>
@@ -413,16 +416,17 @@ export default function SettingsScreen() {
                   <Text style={{ fontSize: 14 }}>📍</Text>
                 </View>
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={s.rowLabel}>Stad voor weersvoorspelling</Text>
-                  <Text style={s.rowSub}>Typ een stad en sla op</Text>
+                  <Text style={s.rowLabel}>{localText("Voorkeursstad (lokaal)", "Bevorzugte Stadt (lokal)", "Preferred city (local)")}</Text>
+                  <Text style={s.rowSub}>{localText("De huidige MC-weerbron gebruikt Bottighofen. Uw voorkeur verandert die bron niet.", "Die aktuelle MC-Wetterquelle nutzt Bottighofen. Ihre Präferenz ändert diese Quelle nicht.", "The current MC weather source uses Bottighofen. Your preference does not change that source.")}</Text>
                 </View>
               </View>
               <View style={{ flexDirection: "row", gap: 10, width: "100%" }}>
                 <TextInput
+                  accessibilityLabel={localText("Voorkeursstad", "Bevorzugte Stadt", "Preferred city")}
                   style={[s.locationInput, { flex: 1, minWidth: 0, flexShrink: 1 }]}
                   value={locationInput}
                   onChangeText={setLocationInput}
-                  placeholder="Bijv. Baden-Baden, DE"
+                  placeholder={localText("Bijv. Baden-Baden, DE", "Zum Beispiel Baden-Baden, DE", "For example Baden-Baden, DE")}
                   placeholderTextColor={C.muted}
                   returnKeyType="done"
                   onSubmitEditing={saveLocation}
@@ -430,6 +434,9 @@ export default function SettingsScreen() {
                   autoCapitalize="words"
                 />
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={localText("Voorkeursstad opslaan", "Bevorzugte Stadt speichern", "Save preferred city")}
+                  accessibilityState={{ disabled: locationSaving, busy: locationSaving }}
                   style={({ pressed }) => [
                     s.locationSaveBtn,
                     locationSaved && { backgroundColor: C.green },
@@ -442,7 +449,7 @@ export default function SettingsScreen() {
                     <ActivityIndicator size="small" color={C.bg} />
                   ) : (
                     <Text style={s.locationSaveBtnText}>
-                      {locationSaved ? "✓" : "Opslaan"}
+                      {locationSaved ? "✓" : localText("Opslaan", "Speichern", "Save")}
                     </Text>
                   )}
                 </Pressable>

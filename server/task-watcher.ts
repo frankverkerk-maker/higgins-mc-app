@@ -75,7 +75,7 @@ export function watchTask(opts: {
     pollCount: 0,
   });
 
-  console.log(`[task-watcher] Taak geregistreerd: ${opts.agentName} (${opts.taskId.substring(0, 8)}…)`);
+  console.log("[task-watcher] task registered", { count: watchedTasks.size });
 }
 
 /**
@@ -95,7 +95,7 @@ async function pollAllTasks() {
   for (const [taskId, task] of watchedTasks) {
     // Timeout check
     if (now - task.registeredAt > TASK_TIMEOUT_MS) {
-      console.log(`[task-watcher] Timeout voor ${task.agentName} (${taskId.substring(0, 8)}…)`);
+      console.log("[task-watcher] task expired", { category: "timeout" });
       tasksToRemove.push(taskId);
       // Send timeout notification
       await sendTaskCompletionNotification({
@@ -114,7 +114,7 @@ async function pollAllTasks() {
       const result = await getTaskStatusFn(taskId);
 
       if (result.agentStatus === "stopped" || result.agentStatus === "error") {
-        console.log(`[task-watcher] ${task.agentName} ${result.agentStatus}: ${taskId.substring(0, 8)}…`);
+        console.log("[task-watcher] task terminal", { status: result.agentStatus });
         tasksToRemove.push(taskId);
 
         // Send push notification
@@ -124,8 +124,8 @@ async function pollAllTasks() {
           status: result.agentStatus as "stopped" | "error",
           resultPreview: result.lastMessage ?? undefined,
           language: task.language,
-        }).catch((err) => {
-          console.error("[task-watcher] Push notificatie mislukt:", err);
+        }).catch(() => {
+          console.error("[task-watcher] push failed", { category: "notification" });
         });
       }
     } catch (_) {

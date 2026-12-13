@@ -10,9 +10,19 @@ Een lokale naam of gewone Command Center-accountsession is geen MC-devicesessie.
 
 Bewaar geschiedenis, concepten, documenten en outbox per eigenaar. Bij eigenaarwissel mag oude inhoud of een laat asynchroon resultaat niet bij de nieuwe eigenaar terechtkomen. Bestaande globale gegevens uitsluitend expliciet lokaal overnemen. Lokaal uitloggen beëindigt de lokale toegang, maar mag geen onbewezen serverrevocatie of externe taakstop claimen.
 
+Een succesvolle geverifieerde MC-installatie en lokale unlink vervangen de persoonlijke queryobservers en bestaande schermstate via een lokale sessie-epoch. Die epoch is geen identiteit en gaat niet naar MC. Onzekere refreshcredentials en approvalpogingen moeten vóór de eerste POST duurzaam worden geclaimd. Een herstart maakt geen nieuwe verzendmogelijkheid; bewaar minimale approvaltombstones ook na lokale unlink.
+
 ## Veilige uitvoering en eerlijke status
 
 Bewaar requestId vóór verzending. Bekende taskId wordt uitsluitend via de bestaande statusroute gelezen. Een onzekere gewone POST wordt niet herhaald. Geen automatische mutationretries of lokale tweede-enginefallback. De interface onderscheidt ontvangen, verwerking, voltooid, mislukt en onbekende ontvangst. Een fout of timeout is nooit een geslaagde goedkeuring. Gebruik geen bedienbare demobesluiten als echte acties.
+
+Publieke daggegevens en de agentdirectory mogen niet uitvallen door een ontbrekende persoonlijke MC-apparaatsessie in een gedeelde transportbatch. Persoonlijke briefing, taken, goedkeuringen en alle mutations blijven afzonderlijk beveiligd. Echte lokale sessiefouten moeten als aanmeldfout herkenbaar zijn en naar de bestaande koppelkaart leiden.
+
+Lees de dagquote uit het actuele MC-contract, inclusief expliciet nullable nieuwsvelden. Houd de quotekaart zichtbaar bij laadfout of lege data. Geef ontbrekende weer-/nieuwsbronnen aan als niet beschikbaar; vervang ze niet door voorbeelden en start geen uitgebreide generator als stille readfallback. Cloudbereikbaarheid bevestigt geen persoonlijke gegevens, opdrachten of aangesloten weerbron.
+
+Gebruik alleen gevalideerde HTTPS-documentreferenties met bewezen bron voor downloads. Een onbewezen legacy-relatief blijft metadata. Onderteken geen willekeurige storagekeys voor anonieme gebruikers. Een lokale naamopslagfout mag de bestaande navigatie niet verbergen. Bestaande controls blijven gelokaliseerd, toegankelijk, minimaal 44px waar bedienbaar en respecteren de systeemvoorkeur voor verminderde beweging.
+
+Een expliciete Toweractie mag ook zonder MC-koppeling uitsluitend het lokale Higgins-chatconcept invullen. Consumeer die routeparameter eenmalig en wis het concept bij eigenaarwissel. Verzenden, uploads en andere persoonlijke acties blijven volledig geverifieerd. Gebruik uitsluitend de vastgelegde pnpm-versie en canonieke pnpm-lock voor reproduceerbare installatie; geen afwijkende tweede npm-lock.
 
 ## Integratieacceptatie van 12 december 2026
 

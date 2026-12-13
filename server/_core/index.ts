@@ -10,20 +10,30 @@ import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { morningBriefScheduledHandler } from "../morning-brief-handler";
-import { initTaskWatcher } from "../task-watcher";
-import { getTaskStatus as manusGetTaskStatus } from "../manus-agent-service";
 import { loadPushTokensFromDb } from "../push-service";
 import { teamDirectoryHandler } from "../team-directory";
 import { withWebBootShell } from "../web-boot";
 import { appBrowserOrigins, browserCors } from "../browser-cors";
+import { RuntimeHealth, controlledShutdown, trpcIngressBoundary, safeHttpError, safeTrpcErrorShape, spaRouteHtml } from "../server-boundary-policy";
 
 // REMOVED: findAvailablePort caused port mismatch bugs
 // Server MUST always bind to port 3000 so client can reliably connect
 // If port 3000 is busy, fail loudly so you notice and fix it
 
+const runtime = new RuntimeHealth();
+let activeServer: ReturnType<typeof createServer> | undefined;
+const shutdown = () => {
+  if (activeServer) controlledShutdown(activeServer, code => process.exit(code));
+  else process.exit(1);
+};
+
 async function startServer() {
   const app = express();
   const server = createServer(app);
+  activeServer = server;
+  // Apply the formatter at the existing HTTP adapter boundary, including its
+  // early parser/context errors. No stack or raw internal exception is public.
+  appRouter._def._config.errorFormatter = safeTrpcErrorShape;
 
   // Browser origins are explicit; CORS is not a substitute for MC authorization.
   app.use(browserCors(appBrowserOrigins([
@@ -32,20 +42,18 @@ async function startServer() {
     process.env.EXPO_PUBLIC_API_BASE_URL,
   ], process.env.NODE_ENV !== "production")));
 
+  app.use("/api/trpc", trpcIngressBoundary());
+  // Disabled entrypoint rejects before heavy body parsing in all environments.
+  app.post("/api/scheduled/morning-brief", (req, res) => morningBriefScheduledHandler(req, res));
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
   registerStorageProxy(app);
   registerOAuthRoutes(app);
 
-  // ── Scheduled endpoints (cron callbacks) ─────────────────────────────────
-  app.post("/api/scheduled/morning-brief", (req, res) => {
-    const lang = (req.body?.lang || req.query?.lang || "nl") as string;
-    return morningBriefScheduledHandler(req, res, lang);
-  });
-
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, timestamp: Date.now() });
+    const health = runtime.snapshot();
+    res.status(health.ok ? 200 : 503).json(health);
   });
 
   // Same-origin, validated directory from MC-cloud. Keep before SPA fallback.
@@ -53,13 +61,17 @@ async function startServer() {
 
   // ── Proxy Health Check — MC-cloud bereikbaarheid + circuit breaker status ──
   app.get("/api/proxy-health", async (_req, res) => {
+    if (!runtime.snapshot().ready) {
+      res.status(503).json({ error: "CC_PROCESS_UNHEALTHY", timestamp: Date.now() });
+      return;
+    }
     try {
       const { checkMcCloudHealth } = await import("../routers/mc-proxy");
       const health = await checkMcCloudHealth();
       const statusCode = health.mcCloudReachable ? 200 : 503;
       res.status(statusCode).json(health);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message, timestamp: Date.now() });
+    } catch {
+      res.status(503).json({ error: "MC_HEALTH_UNAVAILABLE", timestamp: Date.now() });
     }
   });
 
@@ -211,7 +223,8 @@ async function startServer() {
       if (req.method !== "GET") return next();
       if (req.path.startsWith("/api")) return next();
       // Serve the route's own static html if it exists (Expo exports per-route html)
-      const routeHtml = path.join(webDir, req.path.replace(/^\/+/, ""), "index.html");
+      const routeHtml = spaRouteHtml(webDir, req.path);
+      if (!routeHtml) return res.status(400).json({ error: "REQUEST_PATH_INVALID" });
       if (req.path !== "/" && fs.existsSync(routeHtml)) {
         return sendHtml(res, routeHtml);
       }
@@ -222,39 +235,23 @@ async function startServer() {
   }
 
   // ── Initialize push token cache from database ─────────────────────────────────
-  loadPushTokensFromDb().catch(console.error);
-
-  // ── Initialize background task watcher for delegation push notifications ──
-  initTaskWatcher(manusGetTaskStatus);
+  loadPushTokensFromDb().catch(() => console.error("[push] token cache unavailable"));
+  // MC proxy owns execution/status. No dormant local provider watcher starts.
+  app.use(safeHttpError);
 
   const port = parseInt(process.env.PORT || "3000");
 
   server.listen(port, () => {
+    runtime.markReady();
     console.log(`[api] server listening on port ${port}`);
   });
 
-  server.on("error", (err: any) => {
-    if (err.code === "EADDRINUSE") {
-      console.error(`\n❌ FATAL: Port ${port} is already in use!`);
-      console.error(`Kill the process using port ${port} and restart.`);
-      console.error(`On macOS/Linux: lsof -i :${port} | grep LISTEN | awk '{print $2}' | xargs kill -9`);
-      process.exit(1);
-    }
-    throw err;
-  });
+  server.on("error", () => runtime.fail("startup_failed", shutdown));
 }
 
-// ── Global resilience: never let a single error kill the whole server ─────
-// WHY: An unhandled rejection or uncaught exception (e.g. a failed LLM call
-// in a cron handler) would otherwise crash the Node process, taking the API
-// offline and causing 502s in the app until a restart. Logging instead of
-// crashing keeps the API reachable.
-process.on("unhandledRejection", (reason) => {
-  console.error("[api] Unhandled promise rejection (non-fatal):", reason);
-});
+// Fail readiness immediately; the existing process manager owns recovery.
+// Never continue serving a green healthcheck after an uncaught exception.
+process.on("unhandledRejection", () => runtime.fail("unhandled_rejection", shutdown));
+process.on("uncaughtException", () => runtime.fail("uncaught_exception", shutdown));
 
-process.on("uncaughtException", (err) => {
-  console.error("[api] Uncaught exception (non-fatal):", err);
-});
-
-startServer().catch(console.error);
+startServer().catch(() => runtime.fail("startup_failed", shutdown));

@@ -17,6 +17,10 @@ export type VerifiedMcDeviceSession = McDeviceSessionBundle & {
   paired: true;
   authenticatedAt: number;
 };
+// Local no-replay marker, never an MC owner/authentication claim. Its containing
+// single-key record binds it to exactly the stored refresh credential.
+type RefreshClaim = { version: 1; state: "consumed" };
+const REFRESH_CLAIM: RefreshClaim = { version: 1, state: "consumed" };
 export type McDeviceSessionStorage = {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -77,8 +81,10 @@ function authenticatedAt(value: unknown, now: number): number {
   if (!epoch(parsed) || parsed > now + CLOCK_TOLERANCE_MS) throw new CommandError("auth");
   return parsed;
 }
-function verifiedRecord(value: unknown, now: number, allowExpiredRefresh = false): VerifiedMcDeviceSession {
+function verifiedRecord(value: unknown, now: number, allowExpiredRefresh = false, allowClaim = false): VerifiedMcDeviceSession {
   const v = object(value);
+  // Presence alone is fail-closed, including malformed/unknown claim versions.
+  if (!allowClaim && "refreshClaim" in v) throw new CommandError("auth");
   if (v.origin !== MC_ORIGIN || !text(v.ownerId) || v.paired !== true) throw new CommandError("auth");
   const b = bundle(v, now, true, allowExpiredRefresh);
   const at = authenticatedAt(v.authenticatedAt, now);
@@ -89,7 +95,7 @@ type LegacyRecord = { origin: typeof MC_ORIGIN; ownerId: string; deviceId: strin
 function legacyRecord(value: unknown, now: number, allowExpired = false): LegacyRecord {
   const v = object(value);
   // A partial full bundle is NOT an access-only legacy record and cannot be downgraded.
-  if (["refreshToken", "refreshExpiresAt", "scopes", "paired", "authenticatedAt"].some(key => key in v) ||
+  if (["refreshToken", "refreshExpiresAt", "scopes", "paired", "authenticatedAt", "refreshClaim"].some(key => key in v) ||
       v.origin !== MC_ORIGIN || !text(v.ownerId) || !text(v.deviceId) || !text(v.accessToken, 8192) ||
       !epoch(v.accessExpiresAt) || (!allowExpired && v.accessExpiresAt <= now) ||
       v.accessExpiresAt > now + ACCESS_MS + CLOCK_TOLERANCE_MS) throw new CommandError("auth");
@@ -120,6 +126,9 @@ export class McDeviceSessionManager {
   private readonly now: () => number;
   private readonly generation: () => number;
   private readonly timeoutMs: number;
+  private sessionEpoch = 0;
+  private readonly sessionListeners = new Set<() => void>();
+  private logoutSerial = 0;
 
   constructor(private readonly options: McDeviceSessionManagerOptions) {
     if (options.origin !== undefined && options.origin !== MC_ORIGIN) throw new CommandError("forbidden");
@@ -127,6 +136,20 @@ export class McDeviceSessionManager {
     this.generation = options.getAuthGeneration ?? (() => 0);
     this.timeoutMs = options.timeoutMs ?? 15_000;
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new CommandError("protocol");
+  }
+
+  /** Local presentation lifecycle only; never supplies identity or headers.
+   * Stable bound callbacks can be passed directly to useSyncExternalStore. */
+  getSessionEpoch = (): number => this.sessionEpoch;
+  subscribeSessionChanges = (listener: () => void): (() => void) => {
+    this.sessionListeners.add(listener);
+    return () => { this.sessionListeners.delete(listener); };
+  };
+  private publishSessionChange(): void {
+    this.sessionEpoch += 1;
+    for (const listener of [...this.sessionListeners]) {
+      try { listener(); } catch { /* A display subscriber cannot undo a committed session. */ }
+    }
   }
 
   startLogin(): McDeviceLoginTicket {
@@ -218,9 +241,24 @@ export class McDeviceSessionManager {
     let completedTicket = ticket;
     await runOwnerStorageOperation(this.options.storage, async () => {
       this.ensure(ticket);
-      // Recheck expiry after waiting for unrelated queued work, immediately before the single-key write.
+      const previous = await this.current(ticket, () => this.storage(() => this.options.storage.getItem(MC_DEVICE_SESSION_KEY)));
+      // Recheck after both the queue and the asynchronous prior-record read,
+      // immediately before the single-key write.
+      this.ensure(ticket);
       bundle(record, this.now());
-      await this.current(ticket, () => this.storage(() => this.options.storage.setItem(MC_DEVICE_SESSION_KEY, JSON.stringify(record))));
+      const logoutSerial = this.logoutSerial;
+      const written = JSON.stringify(record);
+      let writeError: unknown;
+      try { await this.storage(() => this.options.storage.setItem(MC_DEVICE_SESSION_KEY, written)); }
+      catch (error) { writeError = error; }
+      if (!this.isCurrent(ticket)) {
+        // Logout has already enqueued its full purge, which also captures this
+        // verified owner. Other cancellations must take back their own write
+        // here, before a later installation can acquire the shared queue.
+        if (logoutSerial === this.logoutSerial) await this.rollbackWrite(written, previous);
+        throw new CommandError("auth");
+      }
+      if (writeError !== undefined) throw writeError;
       this.ensure(ticket);
       if (consumeLogin) {
         // Consume exactly at the successful atomic write, before queued old refresh
@@ -231,10 +269,39 @@ export class McDeviceSessionManager {
       }
       this.trusted = record;
       this.needsInstallation = false;
+      if (consumeLogin) this.publishSessionChange();
     });
     // If logout arrived during setItem it has already queued a purge behind this write;
     // current() rejects and cannot repopulate trusted state or authorize a session.
     this.ensure(completedTicket);
+  }
+
+  private isCurrent(ticket: McDeviceLoginTicket): boolean {
+    return !this.blocked && ticket.revision === this.revision && ticket.generation === this.generation();
+  }
+  private async rollbackWrite(written: string, previous: string | null): Promise<void> {
+    try {
+      const actual = await this.storage(() => this.options.storage.getItem(MC_DEVICE_SESSION_KEY));
+      if (actual !== written) return; // Never remove/restore over somebody else's bytes.
+      let restore = false;
+      if (previous) {
+        try {
+          const value = object(parse(previous));
+          // Preserve a consumed family's exact bytes without reviving its access.
+          if ("refreshToken" in value) verifiedRecord(value, this.now(), "refreshClaim" in value, true);
+          else legacyRecord(value, this.now());
+          restore = true;
+        } catch { /* An invalid/expired prior session is not an access fallback. */ }
+      }
+      if (restore) await this.storage(() => this.options.storage.setItem(MC_DEVICE_SESSION_KEY, previous!));
+      else await this.storage(() => this.options.storage.removeItem(MC_DEVICE_SESSION_KEY));
+    } catch {
+      // Do not invalidate a newer login ticket: it may commit after this queued
+      // rollback. Until then uncertain bytes cannot authorize local access.
+      this.needsInstallation = true;
+      this.trusted = null;
+      throw new CommandError("storage");
+    }
   }
 
   async installVerified(value: McDeviceSessionBundle, ticket: McDeviceLoginTicket): Promise<void> {
@@ -257,6 +324,13 @@ export class McDeviceSessionManager {
     const ticket = this.ticket();
     const value = await this.current(ticket, () => this.read(ticket));
     const v = object(value);
+    // Other same-manager readers may see the durable marker while the one
+    // rotation is in flight. Join only that exact revision, never replay it.
+    if ("refreshClaim" in v) {
+      const flight = this.refreshFlight;
+      if (flight && flight.ticket.revision === ticket.revision && flight.ticket.generation === ticket.generation) return flight.promise;
+      throw new CommandError("auth");
+    }
     if (!("refreshToken" in v)) {
       const legacy = legacyRecord(v, this.now());
       this.ensure(ticket);
@@ -308,10 +382,19 @@ export class McDeviceSessionManager {
   }
   private async rotate(ticket: McDeviceLoginTicket, force: boolean): Promise<Session> {
     try {
-      // Re-read within single-flight: a delayed reader must not replay the old refresh token.
-      const record = verifiedRecord(await this.current(ticket, () => this.read(ticket)), this.now());
+      // The read-check-claim is one operation on the same stable adapter queue,
+      // including across manager instances. Failure to persist means NO POST.
+      const { record, claimed } = await runOwnerStorageOperation(this.options.storage, async () => {
+        const raw = await this.current(ticket, () => this.storage(() => this.options.storage.getItem(MC_DEVICE_SESSION_KEY)));
+        const record = verifiedRecord(parse(raw), this.now());
+        this.ensure(ticket);
+        if (!force && record.accessExpiresAt > this.now()) return { record, claimed: null };
+        const claimed = JSON.stringify({ ...record, refreshClaim: REFRESH_CLAIM });
+        await this.current(ticket, () => this.storage(() => this.options.storage.setItem(MC_DEVICE_SESSION_KEY, claimed)));
+        return { record, claimed };
+      });
       this.ensure(ticket);
-      if (!force && record.accessExpiresAt > this.now()) return asSession(record);
+      if (claimed === null) return asSession(record);
       const raw = await this.current(ticket, () => this.request("/api/device/session/refresh", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refreshToken: record.refreshToken }),
@@ -320,7 +403,7 @@ export class McDeviceSessionManager {
       if (next.refreshExpiresAt !== record.refreshExpiresAt || next.refreshToken === record.refreshToken ||
           next.deviceId !== record.deviceId || !sameScopes(next.scopes, record.scopes)) throw new CommandError("auth");
       const verified = await this.current(ticket, () => this.verify(next, ticket, record));
-      await this.current(ticket, () => this.write(verified, ticket));
+      await this.current(ticket, () => this.writeRotation(verified, ticket, claimed));
       return asSession(verified);
     } catch (error) {
       // Logical family invalidation only. Never delete a newer owner's record, and never retry
@@ -334,6 +417,29 @@ export class McDeviceSessionManager {
     }
   }
 
+  private async writeRotation(record: VerifiedMcDeviceSession, ticket: McDeviceLoginTicket, claimed: string): Promise<void> {
+    await runOwnerStorageOperation(this.options.storage, async () => {
+      this.ensure(ticket);
+      const actual = await this.current(ticket, () => this.storage(() => this.options.storage.getItem(MC_DEVICE_SESSION_KEY)));
+      if (actual !== claimed) throw new CommandError("auth");
+      bundle(record, this.now());
+      const written = JSON.stringify(record);
+      let writeError: unknown;
+      try { await this.storage(() => this.options.storage.setItem(MC_DEVICE_SESSION_KEY, written)); }
+      catch (error) { writeError = error; }
+      // A failed/stale replacement must retain the consumed marker, not make
+      // uncertain rotated bytes readable after reload. Still inside the queue.
+      if (writeError !== undefined || !this.isCurrent(ticket)) {
+        await this.rollbackWrite(written, claimed);
+        this.ensure(ticket);
+        throw writeError;
+      }
+      this.trusted = record;
+      this.needsInstallation = false;
+    });
+    this.ensure(ticket);
+  }
+
   /** Synchronous invocation fence; return captured MC owner for the parent's display cleanup.
    * Purge is queued immediately, before a newer login can enqueue its atomic write. */
   async logout(): Promise<string | null> {
@@ -343,7 +449,8 @@ export class McDeviceSessionManager {
     this.revision += 1;
     this.refreshFlight = undefined;
     this.trusted = null;
-    return runOwnerStorageOperation(this.options.storage, async () => {
+    this.logoutSerial += 1;
+    const purge = runOwnerStorageOperation(this.options.storage, async () => {
       let owner = captured?.ownerId ?? null;
       let failure = false;
       try {
@@ -351,7 +458,7 @@ export class McDeviceSessionManager {
         if (!owner && raw) {
           try {
             const value = object(parse(raw));
-            owner = ("refreshToken" in value ? verifiedRecord(value, this.now(), true) : legacyRecord(value, this.now(), true)).ownerId;
+            owner = ("refreshToken" in value ? verifiedRecord(value, this.now(), true, true) : legacyRecord(value, this.now(), true)).ownerId;
           } catch { /* Invalid/untrusted bytes are purged but never become a cleanup owner. */ }
         }
       } catch { failure = true; }
@@ -361,5 +468,8 @@ export class McDeviceSessionManager {
       if (failure) throw new CommandError("storage");
       return owner;
     });
+    // Enqueue before synchronous subscribers can begin a newer installation.
+    this.publishSessionChange();
+    return purge;
   }
 }

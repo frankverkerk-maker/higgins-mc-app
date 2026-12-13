@@ -261,7 +261,7 @@ const styles = StyleSheet.create({
   docIconWrap: { width: 36, height: 36, borderRadius: 8, backgroundColor: "#EFF6FF", alignItems: "center", justifyContent: "center" },
   docIcon: { fontSize: 18 },
   docName: { fontSize: 14, fontWeight: "700", color: "#111111", fontFamily: FONT_BOLD },
-  docMeta: { fontSize: 11, color: "#888888", fontFamily: FONT, marginTop: 1 },
+  docMeta: { fontSize: 11, color: "#666666", fontFamily: FONT, marginTop: 1 },
   deleteBtn: { width: 44, height: 44, borderRadius: 22, backgroundColor: "#FEF2F2", alignItems: "center", justifyContent: "center" },
   deleteBtnText: { fontSize: 13, color: "#DC2626", fontWeight: "700" },
   docCaption: { fontSize: 12, color: "#555555", fontFamily: FONT, lineHeight: 18, marginBottom: 8 },

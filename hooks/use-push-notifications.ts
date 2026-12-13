@@ -1,18 +1,10 @@
-/**
- * usePushNotifications — Higgins MC
- *
- * Regelt:
- * 1. Permissie aanvragen bij de gebruiker
- * 2. Expo Push Token ophalen en opslaan in AsyncStorage
- * 3. Token registreren op de server (zodat Higgins kan pushen)
- * 4. Notificatie-listeners instellen (foreground + tap)
- * 5. Deep link navigatie bij tap op notificatie
- *
- * Gebruik: aanroepen in app/_layout.tsx (root level)
+/** Native push registration uses the existing personal tRPC transport.
+ * A durable claim precedes every POST: an uncertain receipt is never replayed,
+ * including after resume/reload. MC alone supplies the owner; local names do not.
  */
-
-import { useEffect, useRef, useState, useCallback } from "react";
-import { Platform, AppState, type AppStateStatus } from "react-native";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { Platform, AppState } from "react-native";
 import * as Notifications from "expo-notifications";
 import * as Device from "expo-device";
 import Constants from "expo-constants";
@@ -20,196 +12,164 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useRouter } from "expo-router";
 import { useLanguage } from "@/lib/language-provider";
 import { getApiBaseUrl } from "@/constants/oauth";
+import { createTRPCClient } from "@/lib/trpc";
+import { mcDeviceSessions } from "@/lib/mc-device-session-runtime";
+import * as Auth from "@/lib/_core/auth";
+import { runOwnerStorageOperation } from "@/lib/owner-storage-queue";
 
-const PUSH_TOKEN_KEY = "higgins_push_token";
+const CLAIM_PREFIX = "higgins_push_registration_v2:";
+const REGISTRATION_TIMEOUT_MS = 15_000;
+type Registration = { token: string; platform: string; language: string };
+type Claim = Registration & { version: 2; owner: string; endpoint: string; attemptedAt: number; state: "pending" | "acknowledged" };
+const registrationEndpoint = () => `${getApiBaseUrl().replace(/\/$/, "")}/api/trpc`;
+// Shared across concurrent root mounts; persistence is still the reload barrier.
+const flights = new Map<string, Promise<void>>();
 
-// Stel de foreground handler in (globaal, buiten component)
 if (Platform.OS !== "web") {
   Notifications.setNotificationHandler({
-    handleNotification: async () => ({
-      shouldShowAlert: true,
-      shouldPlaySound: true,
-      shouldSetBadge: true,
-      shouldShowBanner: true,
-      shouldShowList: true,
-    }),
+    handleNotification: async () => ({ shouldShowAlert: true, shouldPlaySound: true,
+      shouldSetBadge: true, shouldShowBanner: true, shouldShowList: true }),
   });
 }
 
 export function usePushNotifications() {
-  const [pushToken, setPushToken] = useState<string | null>(null);
-  const [permissionStatus, setPermissionStatus] = useState<string>("unknown");
-  const notificationListener = useRef<Notifications.EventSubscription | null>(null);
-  const responseListener = useRef<Notifications.EventSubscription | null>(null);
+  const [pushState, setPushState] = useState<{ token: string | null; permission: string; context: string }>({ token: null, permission: "unknown", context: "" });
   const router = useRouter();
   const { language } = useLanguage();
+  const epoch = useSyncExternalStore(mcDeviceSessions.subscribeSessionChanges, mcDeviceSessions.getSessionEpoch, mcDeviceSessions.getSessionEpoch);
+  const endpoint = registrationEndpoint();
+  const generation = Auth.getAuthGeneration();
+  const displayContext = JSON.stringify([language, epoch, generation, endpoint]);
+  const context = useRef({ language, epoch, generation, endpoint });
+  context.current = { language, epoch, generation, endpoint };
+  const { mutateAsync } = useMutation({
+    retry: false,
+    // Never enqueue a paused offline mutation for later automatic delivery.
+    networkMode: "always",
+    mutationFn: ({ input, signal, current }: { input: Registration; signal: AbortSignal; current: () => boolean }) => {
+      if (!current() || signal.aborted) throw new Error("PUSH_CONTEXT_CHANGED");
+      // Same canonical personal splitLink, with invocation fences at header and fetch time.
+      return createTRPCClient({ isCurrent: current }).higgins.registerPushToken.mutate(input, { signal });
+    },
+  });
+  const mutateRef = useRef(mutateAsync); mutateRef.current = mutateAsync;
+  const routerRef = useRef(router); routerRef.current = router;
 
   useEffect(() => {
     if (Platform.OS === "web") return;
+    const captured = { ...context.current };
+    const capturedDisplay = JSON.stringify([captured.language, captured.epoch, captured.generation, captured.endpoint]);
+    const setPushToken = (token: string | null) => setPushState(previous => ({ token, permission: previous.context === capturedDisplay ? previous.permission : "unknown", context: capturedDisplay }));
+    const setPermissionStatus = (permission: string) => setPushState(previous => ({ token: previous.context === capturedDisplay ? previous.token : null, permission, context: capturedDisplay }));
+    let active = true, busy = false, navigationReady = false;
+    let coldStartTimer: ReturnType<typeof setTimeout> | undefined;
+    const controllers = new Set<AbortController>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const current = () => active && context.current.language === captured.language &&
+      Auth.getAuthGeneration() === captured.generation && mcDeviceSessions.getSessionEpoch() === captured.epoch && registrationEndpoint() === captured.endpoint;
+    const stop = () => {
+      active = false; navigationReady = false;
+      if (coldStartTimer !== undefined) clearTimeout(coldStartTimer);
+      for (const timer of timers) clearTimeout(timer);
+      for (const controller of controllers) controller.abort();
+    };
+    const invalidate = () => { stop(); setPushToken(null); setPermissionStatus("unknown"); };
+    const unsubscribeAuth = Auth.subscribeAuthChanges(invalidate);
+    const unsubscribeMC = mcDeviceSessions.subscribeSessionChanges(invalidate);
 
-    // Android notification channel
-    if (Platform.OS === "android") {
-      Notifications.setNotificationChannelAsync("higgins-default", {
-        name: "Higgins Notificaties",
-        importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 150, 100, 150],
-        lightColor: "#00D4D4",
-        sound: "default",
-      });
-      Notifications.setNotificationChannelAsync("higgins-approvals", {
-        name: "Goedkeuringen",
-        importance: Notifications.AndroidImportance.HIGH,
-        vibrationPattern: [0, 250, 150, 250],
-        lightColor: "#00D4D4",
-      });
-    }
-
-    // Token registratie met retry
-    registerForPushNotifications().then(async (token) => {
-      if (!token) return;
-      setPushToken(token);
-      await AsyncStorage.setItem(PUSH_TOKEN_KEY, token);
-      await registerTokenOnServer(token, language);
-    });
-
-    // Reconcile: als de app terugkomt uit de achtergrond, controleer of het token
-    // nog geregistreerd is (netwerk was misschien weg bij eerste poging)
-    const handleAppState = (nextState: AppStateStatus) => {
-      if (nextState === "active") {
-        AsyncStorage.getItem(PUSH_TOKEN_KEY).then((storedToken) => {
-          if (storedToken) {
-            registerTokenOnServer(storedToken, language);
+    async function reconcile() {
+      if (!current() || busy || !Device.isDevice) return;
+      busy = true;
+      try {
+        const session = await mcDeviceSessions.session();
+        if (!current() || !session.owner || !session.headers["x-higgins-device-session"]) return;
+        navigationReady = true;
+        if (Platform.OS === "android") {
+          await Notifications.setNotificationChannelAsync("higgins-default", { name: "Higgins Notificaties", importance: Notifications.AndroidImportance.MAX,
+            vibrationPattern: [0, 150, 100, 150], lightColor: "#00D4D4", sound: "default" });
+          if (!current()) return;
+          await Notifications.setNotificationChannelAsync("higgins-approvals", { name: "Goedkeuringen", importance: Notifications.AndroidImportance.HIGH,
+            vibrationPattern: [0, 250, 150, 250], lightColor: "#00D4D4" });
+          if (!current()) return;
+        }
+        let { status } = await Notifications.getPermissionsAsync();
+        if (!current()) return;
+        setPermissionStatus(status);
+        if (status !== "granted") {
+          ({ status } = await Notifications.requestPermissionsAsync());
+          if (!current()) return;
+          setPermissionStatus(status);
+        }
+        if (status !== "granted") { setPushToken(null); return; }
+        const projectId = Constants?.expoConfig?.extra?.eas?.projectId ?? Constants?.easConfig?.projectId;
+        const tokenData = await Notifications.getExpoPushTokenAsync(projectId ? { projectId } : undefined);
+        if (!current() || typeof tokenData.data !== "string" || !tokenData.data.trim()) return;
+        const input: Registration = { token: tokenData.data, language: captured.language, platform: Platform.OS };
+        const endpoint = captured.endpoint;
+        // An unusable native endpoint must not consume a claim or fabricate a route.
+        if (!/^https?:\/\//.test(endpoint)) return;
+        const key = CLAIM_PREFIX + encodeURIComponent(JSON.stringify([session.owner, input.language, endpoint, input.platform, input.token]));
+        setPushToken(input.token);
+        if (flights.has(key)) { await flights.get(key); return; }
+        const work = async () => {
+          const claim: Claim = { ...input, version: 2, owner: session.owner, endpoint, attemptedAt: Date.now(), state: "pending" };
+          const claimed = await runOwnerStorageOperation(AsyncStorage, async () => {
+            if (!current()) return false;
+            // Any existing bytes fail closed. Invalid/old pending bytes are NOT retry permission.
+            if (await AsyncStorage.getItem(key) !== null || !current()) return false;
+            await AsyncStorage.setItem(key, JSON.stringify(claim));
+            return current();
+          });
+          if (!claimed || !current()) return;
+          const latest = await mcDeviceSessions.session();
+          if (!current() || latest.owner !== session.owner) return;
+          const controller = new AbortController(); controllers.add(controller);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => { controller.abort(); reject(new Error("PUSH_REGISTRATION_TIMEOUT")); }, REGISTRATION_TIMEOUT_MS);
+            timers.add(timer);
+          });
+          let onAbort: (() => void) | undefined;
+          const cancelled = new Promise<never>((_, reject) => {
+            onAbort = () => reject(new Error("PUSH_CONTEXT_CHANGED"));
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+          });
+          try {
+            const result = await Promise.race([mutateRef.current({ input, signal: controller.signal, current }), timeout, cancelled]);
+            if (!current() || result?.success !== true) return;
+            await runOwnerStorageOperation(AsyncStorage, async () => {
+              if (current()) await AsyncStorage.setItem(key, JSON.stringify({ ...claim, state: "acknowledged" }));
+            });
+          } finally {
+            if (timer !== undefined) { clearTimeout(timer); timers.delete(timer); }
+            if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+            controllers.delete(controller);
           }
-        });
-      }
-    };
-    const appStateSub = AppState.addEventListener("change", handleAppState);
-
-    // Luister naar notificaties terwijl app open is
-    notificationListener.current = Notifications.addNotificationReceivedListener(
-      (notification) => {
-        // Notificatie ontvangen terwijl app open is — geen extra actie nodig
-        // (setNotificationHandler zorgt al voor weergave)
-        console.log("[push] Notificatie ontvangen:", notification.request.content.title);
-      }
-    );
-
-    // Luister naar taps op notificaties
-    responseListener.current = Notifications.addNotificationResponseReceivedListener(
-      (response) => {
-        const data = response.notification.request.content.data as Record<string, any>;
-        handleNotificationTap(data);
-      }
-    );
-
-    // Verwerk notificatie waarmee app werd geopend (cold start)
+        };
+        const flight = work(); flights.set(key, flight);
+        try { await flight; } finally { if (flights.get(key) === flight) flights.delete(key); }
+      } catch {
+        // No raw errors, tokens, titles, headers or provider bodies in diagnostics.
+        // A pending claim intentionally survives rejection; receipt remains unknown.
+      } finally { busy = false; }
+    }
+    function handleTap(data: unknown) {
+      if (!current() || !navigationReady || !data || typeof data !== "object") return;
+      const type = (data as { type?: unknown }).type;
+      const route = type === "chat" ? "/(tabs)/chat" : type === "agent_update" ? "/(tabs)/agents" : "/(tabs)";
+      routerRef.current.push(route as never);
+    }
+    const received = Notifications.addNotificationReceivedListener(() => { /* foreground handler owns display */ });
+    const responses = Notifications.addNotificationResponseReceivedListener(response => handleTap(response.notification.request.content.data));
     const lastResponse = Notifications.getLastNotificationResponse();
-    if (lastResponse) {
-      const data = lastResponse.notification.request.content.data as Record<string, any>;
-      // Kleine delay zodat navigatie klaar is
-      setTimeout(() => handleNotificationTap(data), 500);
-    }
+    if (lastResponse) coldStartTimer = setTimeout(() => handleTap(lastResponse.notification.request.content.data), 500);
+    const appState = AppState.addEventListener("change", next => {
+      if (next === "active" && current()) void reconcile();
+    });
+    void reconcile();
+    return () => { stop(); unsubscribeAuth(); unsubscribeMC(); received.remove(); responses.remove(); appState.remove(); };
+  }, [language, epoch, endpoint]);
 
-    return () => {
-      notificationListener.current?.remove();
-      responseListener.current?.remove();
-      appStateSub.remove();
-    };
-  }, []);
-
-  function handleNotificationTap(data: Record<string, any>) {
-    if (!data) return;
-    // Deep link op basis van notificatie type
-    switch (data.type) {
-      case "approval":
-        router.push("/(tabs)" as any);       // Command Center — goedkeuringen
-        break;
-      case "chat":
-        router.push("/(tabs)/chat" as any);   // Chat scherm
-        break;
-      case "morning_brief":
-        router.push("/(tabs)" as any);       // Command Center — morning brief
-        break;
-      case "agent_update":
-        router.push("/(tabs)/agents" as any); // Team Pulse
-        break;
-      default:
-        router.push("/(tabs)" as any);
-    }
-  }
-
-  return { pushToken, permissionStatus };
-}
-
-// ─── Helper: token registreren op server met retry (3 pogingen) ────────────────
-const TOKEN_REGISTERED_KEY = "higgins_push_token_registered";
-
-async function registerTokenOnServer(token: string, language: string) {
-  // Skip if already registered this session (avoid redundant calls)
-  const alreadyRegistered = await AsyncStorage.getItem(TOKEN_REGISTERED_KEY);
-  if (alreadyRegistered === token) return;
-
-  const MAX_RETRIES = 3;
-  const baseUrl = getApiBaseUrl();
-
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      const resp = await fetch(`${baseUrl}/api/trpc/higgins.registerPushToken`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ json: { token, platform: Platform.OS, language } }),
-      });
-      if (resp.ok) {
-        await AsyncStorage.setItem(TOKEN_REGISTERED_KEY, token);
-        console.log("[push] Token succesvol geregistreerd op server");
-        return;
-      }
-      throw new Error(`HTTP ${resp.status}`);
-    } catch (err) {
-      console.warn(`[push] Registratie poging ${attempt}/${MAX_RETRIES} mislukt:`, err);
-      if (attempt < MAX_RETRIES) {
-        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt - 1)));
-      }
-    }
-  }
-  console.warn("[push] Token registratie mislukt na 3 pogingen — wordt opnieuw geprobeerd bij app-resume");
-}
-
-// ─── Helper: token ophalen ────────────────────────────────────────────────────
-async function registerForPushNotifications(): Promise<string | null> {
-  if (!Device.isDevice) {
-    console.log("[push] Simulator gedetecteerd — push tokens werken alleen op fysiek apparaat");
-    return null;
-  }
-
-  // Permissie controleren / aanvragen
-  const { status: existingStatus } = await Notifications.getPermissionsAsync();
-  let finalStatus = existingStatus;
-
-  if (existingStatus !== "granted") {
-    const { status } = await Notifications.requestPermissionsAsync();
-    finalStatus = status;
-  }
-
-  if (finalStatus !== "granted") {
-    console.log("[push] Permissie geweigerd");
-    return null;
-  }
-
-  // Expo Push Token ophalen
-  try {
-    const projectId =
-      Constants?.expoConfig?.extra?.eas?.projectId ??
-      Constants?.easConfig?.projectId;
-
-    const tokenData = await Notifications.getExpoPushTokenAsync(
-      projectId ? { projectId } : undefined
-    );
-
-    console.log("[push] Token verkregen:", tokenData.data.substring(0, 30) + "...");
-    return tokenData.data;
-  } catch (err) {
-    console.error("[push] Token ophalen mislukt:", err);
-    return null;
-  }
+  return { pushToken: pushState.context === displayContext ? pushState.token : null,
+    permissionStatus: pushState.context === displayContext ? pushState.permission : "unknown" };
 }

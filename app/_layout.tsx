@@ -1,5 +1,4 @@
 import "@/global.css";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -16,7 +15,7 @@ import {
 } from "react-native-safe-area-context";
 import type { EdgeInsets, Metrics, Rect } from "react-native-safe-area-context";
 
-import { trpc, createTRPCClient } from "@/lib/trpc";
+import { OwnerQueryBoundary } from "@/components/owner-query-boundary";
 import { initManusRuntime, subscribeSafeAreaInsets } from "@/lib/_core/manus-runtime";
 import { SplashAnimation } from "@/components/splash-animation";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -52,10 +51,13 @@ export default function RootLayout() {
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
 
   useEffect(() => {
+    let active = true;
     AsyncStorage.getItem(USER_NAME_KEY).then((name) => {
-      setNeedsOnboarding(!name);
-      setOnboardingChecked(true);
-    });
+      if (active) setNeedsOnboarding(!name);
+    }).catch(() => {
+      if (active) setNeedsOnboarding(true);
+    }).finally(() => { if (active) setOnboardingChecked(true); });
+    return () => { active = false; };
   }, []);
 
   // Initialize Manus runtime for cookie injection from parent container
@@ -75,31 +77,6 @@ export default function RootLayout() {
   }, [handleSafeAreaUpdate]);
 
   // Create clients once and reuse them
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            // Disable automatic refetching on window focus for mobile
-            refetchOnWindowFocus: false,
-            // Retry failed requests with exponential backoff. Combined with the
-            // resilient fetch in lib/trpc.ts, this lets the app survive brief
-            // server restarts / hibernation wake-ups without surfacing errors.
-            retry: 2,
-            retryDelay: (attemptIndex) =>
-              Math.min(1000 * 2 ** attemptIndex, 5000),
-            // Keep showing last good data while refetching in the background.
-            staleTime: 30_000,
-          },
-          mutations: {
-            // Lost acknowledgements must never replay non-idempotent actions.
-            retry: false,
-          },
-        },
-      }),
-  );
-  const [trpcClient] = useState(() => createTRPCClient());
-
   // Ensure minimum 8px padding for top and bottom on mobile
   const providerInitialMetrics = useMemo(() => {
     const metrics = initialWindowMetrics ?? { insets: initialInsets, frame: initialFrame };
@@ -116,8 +93,8 @@ export default function RootLayout() {
   const content = (
     <GestureHandlerRootView style={{ flex: 1 }}>
       {showSplash && <SplashAnimation onFinished={() => setShowSplash(false)} />}
-        <trpc.Provider client={trpcClient} queryClient={queryClient}>
-          <QueryClientProvider client={queryClient}>
+        <OwnerQueryBoundary>
+          <ChatUnreadProvider>
             <AppWithPush />
           {/* Don't render navigation until we know if onboarding is needed (prevents flash) */}
           {onboardingChecked && (
@@ -128,8 +105,8 @@ export default function RootLayout() {
             </Stack>
           )}
           <StatusBar style="auto" />
-        </QueryClientProvider>
-      </trpc.Provider>
+        </ChatUnreadProvider>
+      </OwnerQueryBoundary>
     </GestureHandlerRootView>
   );
 
@@ -139,7 +116,6 @@ export default function RootLayout() {
     return (
       <LanguageProvider>
         <EditionProvider>
-          <ChatUnreadProvider>
             <ThemeProvider>
               <SafeAreaProvider initialMetrics={providerInitialMetrics}>
                 <SafeAreaFrameContext.Provider value={frame}>
@@ -149,7 +125,6 @@ export default function RootLayout() {
                 </SafeAreaFrameContext.Provider>
               </SafeAreaProvider>
             </ThemeProvider>
-          </ChatUnreadProvider>
         </EditionProvider>
       </LanguageProvider>
     );
@@ -158,11 +133,9 @@ export default function RootLayout() {
   return (
     <LanguageProvider>
       <EditionProvider>
-        <ChatUnreadProvider>
           <ThemeProvider>
             <SafeAreaProvider initialMetrics={providerInitialMetrics}>{content}</SafeAreaProvider>
           </ThemeProvider>
-        </ChatUnreadProvider>
       </EditionProvider>
     </LanguageProvider>
   );

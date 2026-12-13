@@ -278,7 +278,8 @@ describe("refresh rotation and single-flight", () => {
     await entered.promise; held.resolve(json(f.next()));
     const results = await Promise.all(calls);
     expect(results.every(result => result.headers[MC_DEVICE_SESSION_HEADER] === "fixture-access-two")).toBe(true);
-    expect(f.fetcher).toHaveBeenCalledTimes(2); expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+    expect(f.fetcher).toHaveBeenCalledTimes(2); expect(f.storage.setItem).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(vi.mocked(f.storage.setItem).mock.calls[0][1])).toEqual({ ...f.rawRecord(), refreshClaim: { version: 1, state: "consumed" } });
     const [url, init] = f.fetcher.mock.calls[0];
     expect(url).toBe(`${MC_ORIGIN}/api/device/session/refresh`);
     expect(init).toMatchObject({ method: "POST", credentials: "omit", redirect: "error", headers: { "Content-Type": "application/json" } });
@@ -304,18 +305,19 @@ describe("refresh rotation and single-flight", () => {
     await expect(f.manager.session()).rejects.toMatchObject({ kind: "auth" });
     await expect(f.manager.refresh()).rejects.toMatchObject({ kind: "auth" });
     expect(f.fetcher).toHaveBeenCalledTimes(1); expect(f.storage.removeItem).not.toHaveBeenCalled();
-    expect(f.storage.setItem).not.toHaveBeenCalled();
+    expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(f.data.get(MC_DEVICE_SESSION_KEY)!)).toEqual({ ...f.rawRecord(), refreshClaim: { version: 1, state: "consumed" } });
   });
   it.each([401, 403, 409, 503])("invalidates local family on refresh HTTP %i; never retries", async code => {
     const f = fixture(); f.seed(); f.setNow(NOW + ACCESS + 1); f.fetcher.mockResolvedValue(json({}, code));
     await expect(f.manager.session()).rejects.toBeDefined(); await expect(f.manager.session()).rejects.toMatchObject({ kind: "auth" });
     expect(f.fetcher).toHaveBeenCalledTimes(1); expect(f.storage.removeItem).not.toHaveBeenCalled();
   });
-  it("rejects rotated status owner mismatch and stores nothing", async () => {
+  it("rejects rotated status owner mismatch and stores only the consumed claim, never the rotation", async () => {
     const f = fixture(); f.seed(); f.setNow(NOW + ACCESS + 1); f.setOwner(B);
     await expect(f.manager.session()).rejects.toMatchObject({ kind: "forbidden" });
-    expect(f.fetcher).toHaveBeenCalledTimes(2); expect(f.storage.setItem).not.toHaveBeenCalled();
-    expect(JSON.parse(f.data.get(MC_DEVICE_SESSION_KEY)!).ownerId).toBe(A);
+    expect(f.fetcher).toHaveBeenCalledTimes(2); expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(f.data.get(MC_DEVICE_SESSION_KEY)!)).toEqual({ ...f.rawRecord({ ownerId: A }), refreshClaim: { version: 1, state: "consumed" } });
   });
   it("new login during uncertain rotation fences the old refresh family until installation", async () => {
     const f = fixture(); f.seed();
@@ -339,7 +341,8 @@ describe("refresh rotation and single-flight", () => {
     await vi.advanceTimersByTimeAsync(51); expect(await work).toMatchObject({ kind: "timeout" });
     held.resolve(json(f.next())); await vi.advanceTimersByTimeAsync(1);
     await expect(f.manager.session()).rejects.toMatchObject({ kind: "auth" });
-    expect(f.fetcher).toHaveBeenCalledTimes(1); expect(f.storage.setItem).not.toHaveBeenCalled();
+    expect(f.fetcher).toHaveBeenCalledTimes(1); expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(f.data.get(MC_DEVICE_SESSION_KEY)!)).toEqual({ ...f.rawRecord(), refreshClaim: { version: 1, state: "consumed" } });
   });
   it("network uncertainty invalidates family and does not delete any owner's bytes", async () => {
     const f = fixture(); f.seed(); f.fetcher.mockRejectedValue(new TypeError("fixture network uncertainty"));

@@ -51,6 +51,9 @@ function createContextFixture(hostname: string, protocol: string, headers: Recor
 }
 
 const hostCases: Array<{ label: string; hostname: string; protocol: string; headers: Record<string, string | string[]>; secure: boolean; domain: string | undefined }> = [
+  { label: "published CC", hostname: "higginsmc-fzaggof9.manus.space", protocol: "https", headers: {}, secure: true, domain: ".manus.space" },
+  { label: "legacy preview host", hostname: "3000-cc-preview.manuspre.computer", protocol: "https", headers: {}, secure: true, domain: ".manuspre.computer" },
+  { label: "regional preview host", hostname: "3000-cc-preview.us5.manus.computer", protocol: "https", headers: {}, secure: true, domain: ".manus.computer" },
   { label: "hosted HTTPS", hostname: "app.fixture.invalid", protocol: "https", headers: {}, secure: true, domain: ".fixture.invalid" },
   { label: "forwarded HTTPS", hostname: "app.fixture.invalid", protocol: "http", headers: { "x-forwarded-proto": "http, https" }, secure: true, domain: ".fixture.invalid" },
   { label: "forwarded HTTPS array", hostname: "app.fixture.invalid", protocol: "http", headers: { "x-forwarded-proto": ["http", "HTTPS"] }, secure: true, domain: ".fixture.invalid" },
@@ -61,14 +64,15 @@ const hostCases: Array<{ label: string; hostname: string; protocol: string; head
 ];
 
 describe("real appRouter.auth.logout + real cookie helper (fake request/response only)", () => {
-  it.each(hostCases)("clears exactly the app session cookie for $label", async ({ hostname, protocol, headers, secure, domain }) => {
+  it.each(hostCases)("clears the host-only app cookie and only its former scope for $label", async ({ hostname, protocol, headers, secure, domain }) => {
     const { ctx, clearedCookies } = createContextFixture(hostname, protocol, headers);
     const result = await appRouter.createCaller(ctx).auth.logout();
     expect(result).toEqual({ success: true });
-    expect(clearedCookies).toEqual([{
-      name: COOKIE_NAME,
-      options: { domain, maxAge: -1, secure, sameSite: "none", httpOnly: true, path: "/" },
-    }]);
+    const options = { secure, sameSite: "none", httpOnly: true, path: "/" };
+    expect(clearedCookies).toEqual([
+      { name: COOKIE_NAME, options },
+      ...(domain ? [{ name: COOKIE_NAME, options: { ...options, domain } }] : []),
+    ]);
     expect(ctx.req.headers).not.toHaveProperty("x-higgins-device-session");
   });
 

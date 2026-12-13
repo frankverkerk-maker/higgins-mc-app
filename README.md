@@ -4,6 +4,10 @@ React Native mobile app with **Expo SDK 54**, **TypeScript**, and **React 19**.
 
 **Tech Stack:** React Native 0.81 | Expo Router 6 | NativeWind 4 (Tailwind CSS) | TypeScript 5.9 | react-native-reanimated 4.x
 
+## Higgins Command Center — reproduceerbare installatie
+
+Deze bestaande app gebruikt uitsluitend `pnpm@9.12.0` en de bijgehouden `pnpm-lock.yaml`. Installeer met `pnpm install --frozen-lockfile --prefer-offline`; gebruik geen tweede npm-lock of brede dependencyupdate. De bestaande SDK54, identifiers, backend en appfuncties blijven behouden. Controleer vóór vrijgave met `pnpm test:prerequisites` en `bash scripts/verify-integration-release.sh`.
+
 ---
 
 ## Quick Start

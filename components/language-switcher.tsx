@@ -18,6 +18,7 @@ import {
 import * as Haptics from "expo-haptics";
 import { useLanguage } from "@/lib/language-provider";
 import { type Language, LANGUAGE_FLAGS } from "@/lib/i18n";
+import { useSystemReducedMotion } from "@/hooks/use-system-reduced-motion";
 
 const FONT = Platform.OS === "ios" ? "Avenir" : undefined;
 const FONT_BOLD = Platform.OS === "ios" ? "Avenir-Heavy" : undefined;
@@ -42,6 +43,7 @@ const LANGUAGES: { code: Language; flag: string; label: string }[] = [
 export function LanguageSwitcher() {
   const { language, setLanguage } = useLanguage();
   const [open, setOpen] = useState(false);
+  const reducedMotion = useSystemReducedMotion();
 
   const current = LANGUAGES.find((l) => l.code === language) ?? LANGUAGES[0];
 
@@ -77,7 +79,7 @@ export function LanguageSwitcher() {
       <Modal
         visible={open}
         transparent
-        animationType="fade"
+        animationType={reducedMotion ? "none" : "fade"}
         onRequestClose={() => setOpen(false)}
       >
         <TouchableWithoutFeedback onPress={() => setOpen(false)}>

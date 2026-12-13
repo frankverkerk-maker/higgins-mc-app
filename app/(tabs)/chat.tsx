@@ -16,6 +16,7 @@ import {
   Alert,
   useWindowDimensions,
 } from "react-native";
+import { useSystemReducedMotion } from "@/hooks/use-system-reduced-motion";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Haptics from "expo-haptics";
 import {
@@ -37,7 +38,7 @@ import { AppBackground } from "@/components/app-background";
 import { trpc } from "@/lib/trpc";
 import { useLanguage } from "@/lib/language-provider";
 import { useChatUnread } from "@/lib/chat-unread-provider";
-import { useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import * as Notifications from "expo-notifications";
 import { TypingDots } from "@/components/typing-dots";
 import { VoiceWaveform } from "@/components/voice-waveform";
@@ -49,7 +50,10 @@ import { useCommandTasks } from "@/hooks/use-command-tasks";
 import { CommandTaskStatus } from "@/components/command-task-status";
 import { getQueue, dequeueMessage } from "@/lib/offline-queue";
 import { readPickedFileBase64 } from "@/lib/picked-file";
-import { getAuthGeneration } from "@/lib/_core/auth";
+import { getAuthGeneration, subscribeAuthChanges } from "@/lib/_core/auth";
+import { mcDeviceSessions } from "@/lib/mc-device-session-runtime";
+import { MAX_DOCUMENT_BYTES, documentOpenUrl, documentCopy, documentFailureText, documentRequiresSignIn, type DocEntry } from "@/lib/document-library";
+import { chatPdfName, validateChatPdfBytes, parseChatDocumentResponse, chatDocumentFields } from "@/lib/chat-media-document";
 import { runOwnerStorageOperation } from "@/lib/owner-storage-queue";
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
@@ -96,6 +100,9 @@ type Message = {
   pdfUrl?: string;
   pdfFileName?: string;
   pdfSizeBytes?: number;
+  pendingDocDelegation?: DocEntry["pendingDocDelegation"];
+  shareUrl?: string;
+  analysisTaskId?: string;
   // Voice memo velden
   audioUri?: string;
   audioDuration?: number; // seconds
@@ -113,6 +120,8 @@ type Message = {
 const CHAT_STORAGE_KEY = "higgins_chat_history_v2";
 const VOICE_AUTOPLAY_KEY = "@higgins_settings_voice_autoplay";
 const VOICE_SPEED_KEY = "@higgins_settings_voice_speed";
+let mediaIdentity = 0;
+const nextMediaId = (prefix: string) => `${prefix}_${Date.now().toString(36)}_${++mediaIdentity}`;
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5] as const;
 
 const getInitialMessage = (name: string | null, lang: string): Message => {
@@ -133,28 +142,37 @@ const getInitialMessage = (name: string | null, lang: string): Message => {
 export default function ChatScreen() {
   const { width } = useWindowDimensions();
   const compact = width < 480;
+  const reducedMotion = useSystemReducedMotion();
   const { t, language } = useLanguage();
   const { setChatActive, notifyReply } = useChatUnread();
+  const router = useRouter();
   const params = useLocalSearchParams<{ prefill?: string; startMeeting?: string }>();
   const { owner: sessionOwner, records: commandRecords, failure: commandFailure, reconnect } = useCommandTasks();
   const [chatReady, setChatReady] = useState(false);
+  const [sessionVersion, setSessionVersion] = useState(0);
   const [messagesOwner, setMessagesOwner] = useState<string>();
   const [submissionFailure, setSubmissionFailure] = useState<ReturnType<typeof classifyFailure>>();
   const submissionLock = useRef(false);
+  const uploadFlight = useRef<string | undefined>(undefined);
+  const generateFlight = useRef<string | undefined>(undefined);
+  const exportFlight = useRef<string | undefined>(undefined);
+  const adoptionFlight = useRef<string | undefined>(undefined);
   // Invalidate synchronously on render: an old callback cannot cross A -> B -> A.
   const lifetime = useRef({ owner: sessionOwner, generation: 0, mounted: true });
   if (lifetime.current.owner !== sessionOwner) {
     lifetime.current = { owner: sessionOwner, generation: lifetime.current.generation + 1, mounted: true };
   }
-  type ActionScope = { owner: string; generation: number; authGeneration: number };
+  const renderAuthGeneration = getAuthGeneration();
+  const renderMcEpoch = mcDeviceSessions.getSessionEpoch();
+  type ActionScope = { owner: string; generation: number; authGeneration: number; mcEpoch: number };
   const isCurrent = useCallback((scope: ActionScope) => lifetime.current.mounted &&
-    lifetime.current.owner === scope.owner && lifetime.current.generation === scope.generation && scope.authGeneration === getAuthGeneration(), []);
+    lifetime.current.owner === scope.owner && lifetime.current.generation === scope.generation && scope.authGeneration === getAuthGeneration() && scope.mcEpoch === mcDeviceSessions.getSessionEpoch(), []);
   const beginAction = useCallback((): ActionScope | undefined => {
-    if (!chatReady || !sessionOwner || messagesOwner !== sessionOwner || !lifetime.current.mounted || lifetime.current.owner !== sessionOwner) {
+    if (renderAuthGeneration !== getAuthGeneration() || renderMcEpoch !== mcDeviceSessions.getSessionEpoch() || !chatReady || !sessionOwner || messagesOwner !== sessionOwner || !lifetime.current.mounted || lifetime.current.owner !== sessionOwner) {
       setSubmissionFailure("auth"); return;
     }
-    return { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration() };
-  }, [chatReady, sessionOwner, messagesOwner]);
+    return { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration(), mcEpoch: mcDeviceSessions.getSessionEpoch() };
+  }, [chatReady, sessionOwner, messagesOwner, renderAuthGeneration, renderMcEpoch]);
   const verifyScope = useCallback(async (scope: ActionScope) => {
     if (!isCurrent(scope)) return false;
     if ((await commandSession()).owner !== scope.owner) throw new CommandError("auth");
@@ -179,7 +197,7 @@ export default function ChatScreen() {
   // Fire a light local notification when Higgins replies while the app is backgrounded
   // or the user is on another tab. No-op on web / when permission is missing.
   const notifyHigginsReply = useCallback(async (preview: string) => {
-    const scope = sessionOwner ? { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration() } : undefined;
+    const scope = sessionOwner ? { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration(), mcEpoch: mcDeviceSessions.getSessionEpoch() } : undefined;
     if (!scope || !isCurrent(scope)) return;
     notifyReply();
     if (Platform.OS === "web") return;
@@ -283,12 +301,12 @@ export default function ChatScreen() {
   }, []);
 
   // tRPC mutations
-  const transcribeMutation = trpc.higgins.transcribe.useMutation();
-  const transcribeMeetingMutation = trpc.higgins.transcribeMeeting.useMutation();
-  const generatePdfMutation = trpc.higgins.generatePdf.useMutation();
-  const exportChatMutation = trpc.higgins.exportChat.useMutation();
-  const speakMutation = trpc.higgins.speak.useMutation();
-  const uploadPdfMutation = trpc.higgins.uploadPdf.useMutation();
+  const transcribeMutation = trpc.higgins.transcribe.useMutation({ retry: false });
+  const transcribeMeetingMutation = trpc.higgins.transcribeMeeting.useMutation({ retry: false });
+  const generatePdfMutation = trpc.higgins.generatePdf.useMutation({ retry: false });
+  const exportChatMutation = trpc.higgins.exportChat.useMutation({ retry: false });
+  const speakMutation = trpc.higgins.speak.useMutation({ retry: false });
+  const uploadPdfMutation = trpc.higgins.uploadPdf.useMutation({ retry: false });
 
   // ─── TTS playback functions ──────────────────────────────────────────────────
   const stopPlayback = useCallback(() => {
@@ -409,35 +427,26 @@ export default function ChatScreen() {
   // Meeting recorder (apart exemplaar)
   const meetingRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
 
-  // Pulserende animatie voor chat mic knop
+  // Use the shared system preference; stop each local loop at cleanup.
   useEffect(() => {
-    if (isRecording) {
-      Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, { toValue: 1.25, duration: 600, useNativeDriver: true }),
-          Animated.timing(pulseAnim, { toValue: 1, duration: 600, useNativeDriver: true }),
-        ])
-      ).start();
-    } else {
-      pulseAnim.stopAnimation();
-      pulseAnim.setValue(1);
-    }
-  }, [isRecording]);
+    if (!isRecording || reducedMotion) { pulseAnim.stopAnimation(); pulseAnim.setValue(1); return; }
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(pulseAnim, { toValue: 1.25, duration: 600, useNativeDriver: true }),
+      Animated.timing(pulseAnim, { toValue: 1, duration: 600, useNativeDriver: true }),
+    ]));
+    loop.start();
+    return () => { loop.stop(); pulseAnim.stopAnimation(); pulseAnim.setValue(1); };
+  }, [isRecording, reducedMotion, pulseAnim]);
 
-  // Pulserende animatie voor vergadering opname knop
   useEffect(() => {
-    if (isMeetingRecording) {
-      Animated.loop(
-        Animated.sequence([
-          Animated.timing(meetingPulseAnim, { toValue: 1.15, duration: 800, useNativeDriver: true }),
-          Animated.timing(meetingPulseAnim, { toValue: 1, duration: 800, useNativeDriver: true }),
-        ])
-      ).start();
-    } else {
-      meetingPulseAnim.stopAnimation();
-      meetingPulseAnim.setValue(1);
-    }
-  }, [isMeetingRecording]);
+    if (!isMeetingRecording || reducedMotion) { meetingPulseAnim.stopAnimation(); meetingPulseAnim.setValue(1); return; }
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(meetingPulseAnim, { toValue: 1.15, duration: 800, useNativeDriver: true }),
+      Animated.timing(meetingPulseAnim, { toValue: 1, duration: 800, useNativeDriver: true }),
+    ]));
+    loop.start();
+    return () => { loop.stop(); meetingPulseAnim.stopAnimation(); meetingPulseAnim.setValue(1); };
+  }, [isMeetingRecording, reducedMotion, meetingPulseAnim]);
 
   // Vergadering timer
   useEffect(() => {
@@ -460,7 +469,7 @@ export default function ChatScreen() {
   // ─── Persistente chat opslag ──────────────────────────────────────────────
   const saveMessages = useCallback(async (msgs: Message[]) => {
     if (!sessionOwner) return;
-    const scope = { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration() };
+    const scope = { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration(), mcEpoch: mcDeviceSessions.getSessionEpoch() };
     try {
       // Sla de laatste 50 berichten op (zonder het initiële welkomstbericht)
       const toSave = msgs.slice(-50).map(m => ({
@@ -547,99 +556,73 @@ export default function ChatScreen() {
   }, [userName, language, sessionOwner]);
 
   const recoverLegacyHistory = useCallback(async () => {
+    if (adoptionFlight.current) return;
+    const scope = beginAction();
+    if (!scope) return;
+    const flight = nextMediaId("adoption");
+    adoptionFlight.current = flight;
+    const ensureCurrent = () => { if (!isCurrent(scope)) throw new CommandError("auth"); };
     try {
-      if (!sessionOwner || (await commandSession()).owner !== sessionOwner) throw new CommandError("auth");
-      const restored = await adoptLegacyChatHistory(AsyncStorage, sessionOwner);
-      if ((await commandSession()).owner !== sessionOwner) return;
+      if (!await verifyScope(scope)) return;
+      const restored = await adoptLegacyChatHistory(AsyncStorage, scope.owner, ensureCurrent);
+      if (!await verifyScope(scope)) return;
+      ensureCurrent();
       setMessages(restored.map(message => ({ ...message, timestamp: new Date(message.timestamp) })) as Message[]);
       setLegacyHistoryAvailable(false);
-      // Old attachments remain readable after this explicit on-device adoption.
-    } catch (error) { setSubmissionFailure(classifyFailure(error)); }
-  }, [sessionOwner]);
+      // Preserve old attachment metadata; unknown relative URLs remain non-openable.
+    } catch (error) { if (isCurrent(scope)) setSubmissionFailure(classifyFailure(error)); }
+    finally { if (adoptionFlight.current === flight) adoptionFlight.current = undefined; }
+  }, [beginAction, verifyScope, isCurrent]);
 
   // ─── PDF upload handler ───────────────────────────────────────────────────
   const handleUploadPdf = useCallback(async () => {
+    if (uploadFlight.current) return;
     const scope = beginAction();
-    if (!scope || isUploading) return;
+    if (!scope) return;
+    // Reserve synchronously BEFORE any picker/session await. Never replay a mutation.
+    const flight = nextMediaId("upload");
+    uploadFlight.current = flight;
+    setIsUploading(true);
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
       if (!await verifyScope(scope)) return;
-      const result = await DocumentPicker.getDocumentAsync({
-        type: ["application/pdf", "*/*"],
-        copyToCacheDirectory: true,
-        multiple: true,
-      });
+      const result = await DocumentPicker.getDocumentAsync({ type: "application/pdf", copyToCacheDirectory: true, multiple: true });
       if (!isCurrent(scope) || result.canceled || !result.assets?.length) return;
-
-      setIsUploading(true);
-
-      // Verwerk elk geselecteerd bestand sequentieel
+      if (result.assets.length > 10) throw new Error("PDF_INVALID");
       for (let i = 0; i < result.assets.length; i++) {
         if (!isCurrent(scope)) return;
         const asset = result.assets[i];
-        const fileName = asset.name ?? `document_${Date.now()}_${i}.pdf`;
-        const mimeType = asset.mimeType ?? "application/pdf";
-
-        // Toon user bericht met bestandsnaam
-        const userMsg: Message = {
-          id: `${Date.now()}_u${i}`,
-          role: "user",
-          content: `📎 ${fileName}${result.assets.length > 1 ? ` (${i + 1}/${result.assets.length})` : ""}`,
-          timestamp: new Date(),
-          type: "text",
-        };
-        upsertMessage(scope, userMsg);
-
+        const fileId = `${flight}_${i}`;
         try {
+          const fileName = chatPdfName(asset);
           const base64 = await readPickedFileBase64(asset, {
-            platform: Platform.OS,
-            readNative: uri => FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
+            platform: Platform.OS, maxBytes: MAX_DOCUMENT_BYTES,
+            readNative: uri => {
+              if (!isCurrent(scope)) throw new CommandError("auth");
+              return FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
+            },
           });
+          validateChatPdfBytes(base64);
           if (!await verifyScope(scope)) return;
-          const uploadResult = await uploadPdfMutation.mutateAsync({
-            base64,
-            fileName,
-            mimeType,
-            userName: userName ?? undefined,
-            language,
-          });
+          upsertMessage(scope, { id: `${fileId}_user`, role: "user", content: `📎 ${fileName}`, timestamp: new Date(), type: "text" });
+          const response = await uploadPdfMutation.mutateAsync({ base64, fileName, mimeType: "application/pdf", userName: userName ?? undefined, language });
           if (!await verifyScope(scope)) return;
-          if (uploadResult.success === false || typeof uploadResult.url !== "string" || !uploadResult.url || typeof uploadResult.fileName !== "string") throw new CommandError("protocol");
-          const pdfMsg: Message = {
-            id: `${Date.now()}_p${i}`,
-            role: "assistant",
-            content: uploadResult.higginsResponse,
-            timestamp: new Date(),
-            type: "pdf",
-            pdfUrl: uploadResult.url,
-            pdfFileName: uploadResult.fileName,
-            pdfSizeBytes: uploadResult.sizeBytes,
-            delegationTaskId: (uploadResult as any).delegationTaskId,
-            assignedAgent: (uploadResult as any).assignedAgent,
-            pageCount: (uploadResult as any).pageCount,
-          };
-          upsertMessage(scope, pdfMsg);
-        } catch (_fileErr) {
+          const doc = parseChatDocumentResponse(response, `${fileId}_pdf`);
+          upsertMessage(scope, { id: doc.id, role: "assistant", timestamp: new Date(), ...chatDocumentFields(doc) });
+        } catch (error) {
           if (!isCurrent(scope)) return;
-          setSubmissionFailure(classifyFailure(_fileErr));
-          const errMsg: Message = {
-            id: `${Date.now()}_e${i}`,
-            role: "assistant",
-            content: `⚠️ Kon ${fileName} niet verwerken. Probeer het opnieuw.`,
-            timestamp: new Date(),
-            type: "text",
-          };
-          upsertMessage(scope, errMsg);
+          setSubmissionFailure(classifyFailure(error));
+          upsertMessage(scope, { id: `${fileId}_error`, role: "assistant", content: documentFailureText(error, language), timestamp: new Date(), type: "text" });
+          if (documentRequiresSignIn(error)) return;
         }
       }
-
-      if (isCurrent(scope) && Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    } catch (_err) {
-      if (isCurrent(scope)) { setSubmissionFailure(classifyFailure(_err)); Alert.alert("Fout", t.chat.uploadError); }
+    } catch (error) {
+      if (isCurrent(scope)) { setSubmissionFailure(classifyFailure(error)); Alert.alert(documentCopy(language, "Bijlage", "Anhang", "Attachment"), documentFailureText(error, language)); }
     } finally {
+      if (uploadFlight.current === flight) uploadFlight.current = undefined;
       if (isCurrent(scope)) setIsUploading(false);
     }
-  }, [userName, language, uploadPdfMutation, t, beginAction, isCurrent, verifyScope, upsertMessage, isUploading]);
+  }, [userName, language, uploadPdfMutation, beginAction, isCurrent, verifyScope, upsertMessage]);
 
   // Owner-bound history only. Unbound legacy history remains untouched on disk.
   useEffect(() => {
@@ -667,13 +650,18 @@ export default function ChatScreen() {
     setAgentStatuses({});
     pendingAudioTranscriptRef.current = null;
     setMessagesOwner(sessionOwner);
+    const restoreScope = sessionOwner ? { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration(), mcEpoch: mcDeviceSessions.getSessionEpoch() } : undefined;
     (async () => {
+      if (restoreScope) {
+        try { if (!await verifyScope(restoreScope) || !active) return; }
+        catch { if (active) setSubmissionFailure("auth"); return; }
+      }
       const storedName = await AsyncStorage.getItem("higgins_user_name");
-      if (!active) return;
+      if (!active || (restoreScope && !isCurrent(restoreScope))) return;
       setUserName(storedName);
       try {
         const stored = sessionOwner ? await AsyncStorage.getItem(commandChatStorageKey(sessionOwner)) : null;
-        if (!active) return;
+        if (!active || (restoreScope && !isCurrent(restoreScope))) return;
         const parsed = stored ? JSON.parse(stored) as Array<Message & { timestamp: string }> : [];
         const restored = parsed.map(message => ({ ...message, timestamp: new Date(message.timestamp) }));
         setMessages(restored.length ? restored : [getInitialMessage(storedName, language)]);
@@ -685,18 +673,21 @@ export default function ChatScreen() {
     return () => { active = false; };
     // A language switch changes copy, not the authenticated conversation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionOwner]);
+  }, [sessionOwner, sessionVersion]);
 
-  // Preserve the existing Tower entry without carrying a previous owner's draft.
+  // A deliberate Tower entry is a local draft, not a personal command. Consume
+  // its route parameter so an owner-bound root remount cannot reintroduce it.
   const consumedPrefill = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (chatReady && sessionOwner && messagesOwner === sessionOwner && typeof params.prefill === "string" && consumedPrefill.current !== params.prefill) {
+    if (typeof params.prefill !== "string") { consumedPrefill.current = undefined; return; }
+    if (chatReady && messagesOwner === sessionOwner && consumedPrefill.current !== params.prefill) {
       consumedPrefill.current = params.prefill;
       setInput(params.prefill);
+      router.setParams({ prefill: undefined });
     }
-  }, [params.prefill, chatReady, sessionOwner, messagesOwner]);
+  }, [params.prefill, chatReady, sessionOwner, messagesOwner, router]);
 
-  // ─── Bouw agent status context voor Higgins ───────────────────────────────
+  // ─── Bouw agent status context voor Higgins ─────────────────────────────
   // Alleen geactiveerde agents worden meegestuurd — geen misleidende hardcoded statussen
   const buildAgentContext = (): string => {
     const activeAgents = Object.entries(agentStatuses);
@@ -720,7 +711,7 @@ export default function ChatScreen() {
   } | null>(null);
 
   useEffect(() => {
-    if (!chatReady || !sessionOwner || messagesOwner !== sessionOwner) return;
+    if (renderAuthGeneration !== getAuthGeneration() || renderMcEpoch !== mcDeviceSessions.getSessionEpoch() || !chatReady || !sessionOwner || messagesOwner !== sessionOwner) return;
     const proposalRecord = commandRecords.find(record => {
       const proposal = record.response?.pendingDelegation;
       if (record.owner !== sessionOwner || !proposal || record.state !== "completed") return false;
@@ -831,10 +822,12 @@ export default function ChatScreen() {
   // ─── PDF genereren van het laatste Higgins antwoord ───────────────────────
   const handleGeneratePdf = useCallback(async () => {
     const scope = beginAction();
-    if (!scope || isGeneratingPdf) return;
+    if (!scope || generateFlight.current) return;
     // Zoek het laatste assistant bericht
     const lastAssistant = [...messages].reverse().find(m => m.role === "assistant" && m.type === "text");
     if (!lastAssistant) return;
+    const flight = nextMediaId("generated");
+    generateFlight.current = flight;
 
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     setIsGeneratingPdf(true);
@@ -848,26 +841,19 @@ export default function ChatScreen() {
         language,
       });
       if (!await verifyScope(scope)) return;
-      if (result.success === false || typeof result.url !== "string" || !result.url || typeof result.fileName !== "string") throw new CommandError("protocol");
-      const pdfMsg: Message = {
-        id: Date.now().toString(),
-        role: "assistant",
-        content: "Ik heb het rapport voor u gegenereerd in de Carpe Diem huisstijl.",
-        timestamp: new Date(),
-        type: "pdf",
-        pdfUrl: result.url,
-        pdfFileName: result.fileName,
-        pdfSizeBytes: result.sizeBytes,
-      };
+      const caption = documentCopy(language, "Ik heb het rapport voor u gegenereerd in de Carpe Diem huisstijl.", "Ich habe den Bericht im Carpe-Diem-Stil für Sie erstellt.", "I generated the report for you in the Carpe Diem style.");
+      const doc = parseChatDocumentResponse(result, flight, caption);
+      const pdfMsg: Message = { id: doc.id, role: "assistant", timestamp: new Date(), ...chatDocumentFields(doc) };
 
       if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       upsertMessage(scope, pdfMsg);
     } catch (err) {
       if (!isCurrent(scope)) return;
       setSubmissionFailure(classifyFailure(err));
-      Alert.alert("PDF fout", "Het genereren van de PDF is mislukt. Probeer het opnieuw.");
+      Alert.alert(documentCopy(language, "PDF fout", "PDF-Fehler", "PDF error"), documentFailureText(err, language));
       if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
     } finally {
+      if (generateFlight.current === flight) generateFlight.current = undefined;
       if (isCurrent(scope)) setIsGeneratingPdf(false);
     }
   }, [messages, generatePdfMutation, userName, language, beginAction, verifyScope, isCurrent, upsertMessage, isGeneratingPdf]);
@@ -875,8 +861,10 @@ export default function ChatScreen() {
   // ─── Export hele chat als PDF ─────────────────────────────────────────────────────────────────
   const handleExportChat = useCallback(async () => {
     const scope = beginAction();
-    if (!scope || isExporting) return;
+    if (!scope || exportFlight.current) return;
     if (messages.length === 0) return;
+    const flight = nextMediaId("export");
+    exportFlight.current = flight;
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     setIsExporting(true);
 
@@ -899,18 +887,19 @@ export default function ChatScreen() {
         language,
       });
       if (!await verifyScope(scope)) return;
-      if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-
-      // Open the PDF URL
-      await Linking.openURL(result.url);
+      const doc = parseChatDocumentResponse(result, flight, "", "Higgins Chat.pdf");
+      const url = documentOpenUrl(doc.url);
+      if (!url) throw new CommandError("protocol");
+      if (!isCurrent(scope)) return;
+      await Linking.openURL(url);
+      if (isCurrent(scope) && Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (err) {
       if (!isCurrent(scope)) return;
-      Alert.alert(
-        t.chat.exportChatError ?? "Export failed",
-        "Could not export the conversation. Please try again."
-      );
+      setSubmissionFailure(classifyFailure(err));
+      Alert.alert(documentCopy(language, "Export mislukt", "Export fehlgeschlagen", "Export failed"), documentFailureText(err, language));
       if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
     } finally {
+      if (exportFlight.current === flight) exportFlight.current = undefined;
       if (isCurrent(scope)) setIsExporting(false);
     }
   }, [messages, exportChatMutation, userName, language, t, beginAction, verifyScope, isCurrent, isExporting]);
@@ -929,6 +918,54 @@ export default function ChatScreen() {
     try { void Promise.resolve(meetingRecorder.stop()).catch(() => {}); } catch (_) {}
   }, [sessionOwner, audioRecorder, meetingRecorder]);
 
+  // Reuse the existing picked-file client cap; not a claimed MC/provider duration limit.
+  const readRecording = useCallback(async (uri: string, scope: ActionScope) => {
+    const info = await FileSystem.getInfoAsync(uri);
+    if (!isCurrent(scope)) throw new CommandError("auth");
+    if (!info.exists || !("size" in info) || !Number.isFinite(info.size) || info.size <= 0) throw new Error("FILE_SIZE_INVALID");
+    return readPickedFileBase64({ uri, size: info.size }, {
+      platform: Platform.OS,
+      readNative: async fileUri => {
+        if (!isCurrent(scope)) throw new CommandError("auth");
+        return FileSystem.readAsStringAsync(fileUri, { encoding: FileSystem.EncodingType.Base64 });
+      },
+    });
+  }, [isCurrent]);
+
+  // Auth and MC-local epoch transitions stop LOCAL media synchronously, not cloud tasks.
+  useEffect(() => {
+    const invalidateMedia = () => {
+      lifetime.current.generation++;
+      stopPlayback();
+      clearInterval(meetingTimerRef.current ?? undefined);
+      meetingTimerRef.current = null;
+      recordingScope.current = undefined;
+      recordingKind.current = undefined;
+      recorderBusy.current = false;
+      pendingAudioTranscriptRef.current = null;
+      setIsMeetingRecording(false);
+      setMeetingDuration(0);
+      setMeetingResult(null);
+      setShowMeetingModal(false);
+      setIsProcessingMeeting(false);
+      setIsTranscribing(false);
+      setIsUploading(false);
+      setIsGeneratingPdf(false);
+      setIsExporting(false);
+      setInput("");
+      setMessages([]);
+      setMessagesOwner(undefined);
+      setChatReady(false);
+      setSessionVersion(version => version + 1);
+      setSubmissionFailure("auth");
+      try { void Promise.resolve(audioRecorder.stop()).catch(() => {}); } catch (_) {}
+      try { void Promise.resolve(meetingRecorder.stop()).catch(() => {}); } catch (_) {}
+    };
+    const unsubscribeAuth = subscribeAuthChanges(invalidateMedia);
+    const unsubscribeMc = mcDeviceSessions.subscribeSessionChanges(invalidateMedia);
+    return () => { unsubscribeAuth(); unsubscribeMc(); };
+  }, [stopPlayback, audioRecorder, meetingRecorder]);
+
   const handleVoicePress = useCallback(async () => {
     if (Platform.OS === "web" || recorderBusy.current || isTranscribing || isProcessingMeeting || recordingKind.current === "meeting") return;
     const scope = beginAction();
@@ -944,13 +981,13 @@ export default function ChatScreen() {
         recordingKind.current = undefined;
         const uri = audioRecorder.uri;
         if (!uri) throw new CommandError("provider");
-        const memoMsg: Message = { id: `vm_${Date.now()}`, role: "user", content: "", timestamp: new Date(), type: "voiceMemo",
+        const memoMsg: Message = { id: nextMediaId("vm"), role: "user", content: "", timestamp: new Date(), type: "voiceMemo",
           audioUri: uri, audioDuration: Math.max(1, Math.round((Date.now() - recordStartRef.current) / 1000)) };
         memoId = memoMsg.id;
         upsertMessage(scope, memoMsg);
         setIsTranscribing(true);
         const draftAtStart = input;
-        const base64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
+        const base64 = await readRecording(uri, scope);
         if (!await verifyScope(scope)) return;
         const result = await transcribeMutation.mutateAsync({ audioBase64: base64, mimeType: "audio/m4a" });
         if (!await verifyScope(scope)) return;
@@ -979,11 +1016,11 @@ export default function ChatScreen() {
       if (!isCurrent(scope)) return;
       recordingKind.current = undefined;
       setSubmissionFailure(classifyFailure(error));
-      if (memoId) updateMessages(scope, previous => previous.map(message => message.id === memoId ? { ...message, content: "(Transcriptie mislukt)" } : message));
+      if (memoId) updateMessages(scope, previous => previous.map(message => message.id === memoId ? { ...message, content: documentCopy(language, "(Transcriptie mislukt)", "(Transkription fehlgeschlagen)", "(Transcription failed)") } : message));
     } finally {
       if (isCurrent(scope)) { recorderBusy.current = false; setIsTranscribing(false); }
     }
-  }, [isRecording, isTranscribing, isProcessingMeeting, input, audioRecorder, transcribeMutation, beginAction, verifyScope, isCurrent, upsertMessage, updateMessages]);
+  }, [isRecording, isTranscribing, isProcessingMeeting, input, audioRecorder, transcribeMutation, beginAction, verifyScope, isCurrent, upsertMessage, updateMessages, readRecording]);
 
   // ─── Vergadering opname starten / stoppen ─────────────────────────────────
   const handleMeetingPress = useCallback(async () => {
@@ -1005,7 +1042,7 @@ export default function ChatScreen() {
         setMeetingError(false);
         setMeetingResult(null);
         setShowMeetingModal(true);
-        const base64 = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
+        const base64 = await readRecording(uri, scope);
         if (!await verifyScope(scope)) return;
         const result = await transcribeMeetingMutation.mutateAsync({ audioBase64: base64, mimeType: "audio/m4a", userName: userName ?? undefined });
         if (!await verifyScope(scope)) return;
@@ -1037,12 +1074,12 @@ export default function ChatScreen() {
     } finally {
       if (isCurrent(scope)) { recorderBusy.current = false; setIsProcessingMeeting(false); }
     }
-  }, [isMeetingRecording, isTranscribing, isProcessingMeeting, meetingRecorder, transcribeMeetingMutation, userName, beginAction, verifyScope, isCurrent]);
+  }, [isMeetingRecording, isTranscribing, isProcessingMeeting, meetingRecorder, transcribeMeetingMutation, userName, beginAction, verifyScope, isCurrent, readRecording]);
 
   const meetingShortcutUsed = useRef(false);
   useEffect(() => {
     if (params.startMeeting !== "true" || Platform.OS === "web" || !chatReady || !sessionOwner || meetingShortcutUsed.current) return;
-    const scope = { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration() };
+    const scope = { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration(), mcEpoch: mcDeviceSessions.getSessionEpoch() };
     const timer = setTimeout(() => {
       if (!isCurrent(scope)) return;
       meetingShortcutUsed.current = true;
@@ -1075,14 +1112,14 @@ export default function ChatScreen() {
   // Keep tracker completion bound to this screen's owner/generation.
   const pdfComplete = (scope: ActionScope, messageId: string, result: string | null) => {
     updateMessages(scope, previous => previous.map(item => item.id === messageId && item.delegationTaskId ? { ...item,
-      content: item.content + (result ? `\n\n${result}` : ""), delegationTaskId: undefined } : item));
+      content: item.content + (result ? `\n\n${result}` : ""), analysisTaskId: item.analysisTaskId ?? item.delegationTaskId, delegationTaskId: undefined } : item));
   };
 
   // ─── Render bericht ───────────────────────────────────────────────────────
   const renderMessage = ({ item }: { item: Message }) => {
     const isUser = item.role === "user";
     const command = commandRecords.find(record => record.requestId === item.requestId);
-    const scope = sessionOwner ? { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration() } : undefined;
+    const scope = sessionOwner ? { owner: sessionOwner, generation: lifetime.current.generation, authGeneration: getAuthGeneration(), mcEpoch: mcDeviceSessions.getSessionEpoch() } : undefined;
 
     if (item.type === "pdf") {
       return (
@@ -1104,6 +1141,7 @@ export default function ChatScreen() {
         <View style={[styles.messageRow, isUser && styles.messageRowUser]}>
           {!isUser && <HigginsAvatar size={32} />}
           <VoiceMemoCard
+            key={`${sessionVersion}:${item.id}`}
             audioUri={item.audioUri}
             isActive={() => !!scope && isCurrent(scope)}
             duration={item.audioDuration ?? 0}
@@ -1173,19 +1211,23 @@ export default function ChatScreen() {
               <View style={styles.delegationBtnRow}>
                 <Pressable
                   style={({ pressed }) => [styles.delegationBtnConfirm, pressed && { opacity: 0.7 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel={documentCopy(language, "Delegatie bevestigen", "Delegation bestätigen", "Confirm delegation")}
                   onPress={confirmDelegation}
                 >
                   <Text style={styles.delegationBtnConfirmText}>
                     {pendingDelegation.additionalTargets && pendingDelegation.additionalTargets.length > 0
-                      ? `Alle ${1 + pendingDelegation.additionalTargets.length} activeren ✓`
-                      : "Akkoord ✓"}
+                      ? `${documentCopy(language, "Alle activeren", "Alle aktivieren", "Activate all")} (${1 + pendingDelegation.additionalTargets.length}) ✓`
+                      : documentCopy(language, "Akkoord ✓", "Bestätigen ✓", "Confirm ✓")}
                   </Text>
                 </Pressable>
                 <Pressable
                   style={({ pressed }) => [styles.delegationBtnReject, pressed && { opacity: 0.7 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel={documentCopy(language, "Voorstel afwijzen", "Vorschlag ablehnen", "Reject proposal")}
                   onPress={rejectDelegation}
                 >
-                  <Text style={styles.delegationBtnRejectText}>Nee</Text>
+                  <Text style={styles.delegationBtnRejectText}>{documentCopy(language, "Nee", "Nein", "No")}</Text>
                 </Pressable>
               </View>
             </View>
@@ -1235,6 +1277,8 @@ export default function ChatScreen() {
                 {/* Speed button — only visible when this message is playing */}
                 {playingMsgId === item.id && !isSpeakLoading && (
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={documentCopy(language, "Afspeelsnelheid wijzigen", "Wiedergabegeschwindigkeit ändern", "Change playback speed")}
                     onPress={cycleSpeed}
                     style={({ pressed }) => [{
                       minWidth: 44,
@@ -1358,11 +1402,11 @@ export default function ChatScreen() {
             <HigginsAvatar size={32} />
             <View style={[styles.bubble, styles.bubbleAssistant, styles.typingBubble]}>
               {isTranscribing
-                ? <Text style={[styles.bubbleText, { fontSize: 12 }]}>🎙 Transcriberen...</Text>
+                ? <Text style={[styles.bubbleText, { fontSize: 12 }]}>🎙 {documentCopy(language, "Transcriberen...", "Transkription...", "Transcribing...")}</Text>
                 : isUploading
                   ? <Text style={[styles.bubbleText, { fontSize: 12 }]}>📎 {t.chat.uploadUploading}</Text>
                 : isGeneratingPdf
-                  ? <Text style={[styles.bubbleText, { fontSize: 12 }]}>📄 PDF genereren...</Text>
+                  ? <Text style={[styles.bubbleText, { fontSize: 12 }]}>📄 {documentCopy(language, "PDF genereren...", "PDF wird erstellt...", "Generating PDF...")}</Text>
                   : <TypingDots color={C.cyan} />
               }
             </View>
@@ -1376,7 +1420,7 @@ export default function ChatScreen() {
             <Text style={styles.meetingBannerText}>
               {t.chat.meetingBannerText} · {formatDuration(meetingDuration)}
             </Text>
-            <Pressable onPress={handleMeetingPress} style={styles.meetingBannerStop}>
+            <Pressable accessibilityRole="button" accessibilityLabel={t.chat.meetingBannerStop} onPress={handleMeetingPress} style={styles.meetingBannerStop}>
               <Text style={styles.meetingBannerStopText}>{t.chat.meetingBannerStop}</Text>
             </Pressable>
           </View>
@@ -1427,6 +1471,8 @@ export default function ChatScreen() {
           {/* PDF genereer knop — zichtbaar als er een recent assistant bericht is */}
           {hasRecentAssistantMessage && !isLoading && (
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={documentCopy(language, "PDF genereren", "PDF erstellen", "Generate PDF")}
               style={({ pressed }) => [styles.pdfButton, pressed && { opacity: 0.7 }]}
               onPress={handleGeneratePdf}
               disabled={isGeneratingPdf}
@@ -1454,7 +1500,7 @@ export default function ChatScreen() {
       {/* Vergadering resultaat modal */}
       <Modal
         visible={showMeetingModal && messagesOwner === sessionOwner && !!sessionOwner}
-        animationType="slide"
+        animationType={reducedMotion ? "none" : "slide"}
         presentationStyle="pageSheet"
         onRequestClose={() => setShowMeetingModal(false)}
       >
@@ -1465,7 +1511,7 @@ export default function ChatScreen() {
               <Text style={styles.modalTitle}>{meetingError ? (language === "de" ? "Verarbeitung fehlgeschlagen" : language === "en" ? "Processing failed" : "Verwerking mislukt") : isProcessingMeeting ? t.chat.meetingModalProcessing : t.chat.meetingModalTitle}</Text>
               <Text style={styles.modalSubtitle}>{meetingError ? (language === "de" ? "Keine Zusammenfassung verfügbar" : language === "en" ? "No summary available" : "Geen samenvatting beschikbaar") : isProcessingMeeting ? t.chat.meetingModalProcessingSubtext : t.chat.meetingModalSubtitle}</Text>
             </View>
-            <Pressable onPress={() => setShowMeetingModal(false)} style={styles.modalClose}>
+            <Pressable accessibilityRole="button" accessibilityLabel={documentCopy(language, "Sluiten", "Schließen", "Close")} onPress={() => setShowMeetingModal(false)} style={styles.modalClose}>
               <Text style={styles.modalCloseText}>✕</Text>
             </Pressable>
           </View>
@@ -1496,6 +1542,8 @@ export default function ChatScreen() {
             <View style={styles.modalFooter}>
               <Pressable
                 style={({ pressed }) => [styles.modalBtn, pressed && { opacity: 0.8 }]}
+                accessibilityRole="button"
+                accessibilityLabel={t.chat.meetingModalSendToChat}
                 onPress={sendSummaryToChat}
               >
                 <Text style={styles.modalBtnText}>{t.chat.meetingModalSendToChat}</Text>
@@ -1517,15 +1565,16 @@ function PdfCard({ msg, language, formatFileSize, isActive, onComplete }: {
   const [isOpening, setIsOpening] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const openUrl = msg.pdfUrl ? documentOpenUrl(msg.pdfUrl) : null;
+  const openLabel = documentCopy(language, "PDF openen", "PDF öffnen", "Open PDF");
   const handleOpen = async () => {
-    if (!msg.pdfUrl || !isActive()) return;
+    if (!openUrl || !isActive()) return;
     setIsOpening(true);
     try {
-      const fullUrl = msg.pdfUrl.startsWith("http") ? msg.pdfUrl : `${getApiBaseUrl()}${msg.pdfUrl}`;
       if (!isActive() || !mounted.current) return;
-      await Linking.openURL(fullUrl);
+      await Linking.openURL(openUrl);
     } catch (_) {
-      if (isActive() && mounted.current) Alert.alert("Fout", "Kan de PDF niet openen.");
+      if (isActive() && mounted.current) Alert.alert(documentCopy(language, "PDF fout", "PDF-Fehler", "PDF error"), documentCopy(language, "Kan de PDF niet openen.", "PDF kann nicht geöffnet werden.", "Cannot open the PDF."));
     } finally {
       if (isActive() && mounted.current) setIsOpening(false);
     }
@@ -1542,7 +1591,9 @@ function PdfCard({ msg, language, formatFileSize, isActive, onComplete }: {
       {!!msg.content && <Text style={styles.pdfCaption} numberOfLines={3}>{msg.content}</Text>}
       {!!msg.delegationTaskId && <DelegationTracker taskId={msg.delegationTaskId} agentName={msg.assignedAgent ?? "Higgins"} language={language}
         onComplete={(_status, result) => { if (mounted.current && isActive()) onComplete(result); }} />}
-      <Pressable style={({ pressed }) => [styles.pdfOpenBtn, pressed && { opacity: 0.7 }]} onPress={handleOpen} disabled={isOpening}>
+      {!!msg.pendingDocDelegation && <Text style={styles.pdfCaption}>{documentCopy(language, "Voorstel opgeslagen; niet gedelegeerd", "Vorschlag gespeichert; nicht delegiert", "Proposal saved; not delegated")}: {msg.pendingDocDelegation.targetAgent}</Text>}
+      {!openUrl && <Text style={styles.pdfCaption}>{documentCopy(language, "Download niet beschikbaar; bestandsmetadata bewaard.", "Download nicht verfügbar; Dateimetadaten gespeichert.", "Download unavailable; file metadata retained.")}</Text>}
+      <Pressable accessibilityRole="button" accessibilityLabel={openLabel} accessibilityState={{ disabled: isOpening || !openUrl }} style={({ pressed }) => [styles.pdfOpenBtn, pressed && { opacity: 0.7 }]} onPress={handleOpen} disabled={isOpening || !openUrl}>
         {isOpening ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Text style={styles.pdfOpenBtnText}>{language === "de" ? "Öffnen" : language === "en" ? "Open" : "Openen"} ↓</Text>}
       </Pressable>
     </View>
@@ -1563,7 +1614,7 @@ const styles = StyleSheet.create({
   meetingBanner: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, paddingVertical: 10, backgroundColor: C.redDim, borderTopWidth: 1, borderTopColor: C.red },
   meetingBannerDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: C.red },
   meetingBannerText: { flex: 1, fontSize: 13, color: C.red, fontFamily: FONT, fontWeight: "600" },
-  meetingBannerStop: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 12, backgroundColor: C.red },
+  meetingBannerStop: { minHeight: 44, minWidth: 44, justifyContent: "center", paddingHorizontal: 12, paddingVertical: 5, borderRadius: 12, backgroundColor: C.red },
   meetingBannerStopText: { fontSize: 12, fontWeight: "800", color: "#fff", fontFamily: FONT_BOLD },
   messageList: { padding: 16, gap: 12 },
   messageRow: { flexDirection: "row", alignItems: "flex-end", gap: 8, marginBottom: 8 },
@@ -1637,21 +1688,21 @@ const styles = StyleSheet.create({
   pdfIcon: { fontSize: 20 },
   pdfInfo: { flex: 1, gap: 2 },
   pdfName: { fontSize: 14, fontWeight: "700", color: "#111111", fontFamily: FONT_BOLD },
-  pdfMeta: { fontSize: 11, color: "#888888", fontFamily: FONT },
+  pdfMeta: { fontSize: 11, color: "#666666", fontFamily: FONT },
   pdfCaption: { fontSize: 12, color: "#555555", fontFamily: FONT, lineHeight: 18, marginTop: 2, marginBottom: 4 },
   pdfAnalysingBadge: { flexDirection: "row", alignItems: "center", marginTop: 6, marginBottom: 2, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: "#EFF6FF", borderRadius: 6, borderWidth: 1, borderColor: "#BFDBFE", alignSelf: "flex-start" },
   pdfAnalysingText: { fontSize: 11, color: "#1D4ED8", fontFamily: FONT },
   pdfDelegationBadge: { marginTop: 6, marginBottom: 2, paddingHorizontal: 10, paddingVertical: 4, backgroundColor: "#F0FDF4", borderRadius: 6, borderWidth: 1, borderColor: "#BBF7D0", alignSelf: "flex-start" },
   pdfDelegationText: { fontSize: 11, color: "#15803D", fontWeight: "700", fontFamily: FONT_BOLD },
   pdfTaskResult: { fontSize: 11, color: "#374151", fontFamily: FONT, lineHeight: 16, marginTop: 6, marginBottom: 2, paddingHorizontal: 8, paddingVertical: 6, backgroundColor: "#F9FAFB", borderRadius: 6, borderWidth: 1, borderColor: "#E5E7EB" },
-  pdfOpenBtn: { alignSelf: "flex-end", marginTop: 8, paddingHorizontal: 14, paddingVertical: 7, backgroundColor: "#0891b2", borderRadius: 8, alignItems: "center", justifyContent: "center" },
+  pdfOpenBtn: { minHeight: 44, minWidth: 44, alignSelf: "flex-end", marginTop: 8, paddingHorizontal: 14, paddingVertical: 7, backgroundColor: "#0891b2", borderRadius: 8, alignItems: "center", justifyContent: "center" },
   pdfOpenBtnText: { fontSize: 12, fontWeight: "700", color: "#FFFFFF", fontFamily: FONT_BOLD },
   // Modal
   modal: { flex: 1, backgroundColor: C.bg },
   modalHeader: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 20, paddingVertical: 16, borderBottomWidth: 1, borderBottomColor: C.border, backgroundColor: C.surface },
   modalTitle: { fontSize: 16, fontWeight: "800", color: C.text, fontFamily: FONT_BOLD },
   modalSubtitle: { fontSize: 12, color: C.cyan, fontFamily: FONT, marginTop: 2 },
-  modalClose: { width: 32, height: 32, borderRadius: 16, backgroundColor: C.surface2, alignItems: "center", justifyContent: "center" },
+  modalClose: { width: 44, height: 44, borderRadius: 16, backgroundColor: C.surface2, alignItems: "center", justifyContent: "center" },
   modalCloseText: { fontSize: 14, color: C.muted, fontWeight: "700" },
   modalLoading: { flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 40 },
   modalLoadingText: { fontSize: 16, color: C.text, fontFamily: FONT, textAlign: "center" },
@@ -1668,8 +1719,8 @@ const styles = StyleSheet.create({
   delegationInfoRow: { marginBottom: 6 },
   delegationInfoText: { fontSize: 12, color: C.cyan, fontFamily: FONT, opacity: 0.9 },
   delegationBtnRow: { flexDirection: "row", gap: 8 },
-  delegationBtnConfirm: { backgroundColor: C.cyan, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 14 },
+  delegationBtnConfirm: { minHeight: 44, minWidth: 44, justifyContent: "center", backgroundColor: C.cyan, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 14 },
   delegationBtnConfirmText: { fontSize: 13, fontWeight: "700", color: C.bg, fontFamily: FONT_BOLD },
-  delegationBtnReject: { backgroundColor: "rgba(255,255,255,0.1)", paddingHorizontal: 14, paddingVertical: 6, borderRadius: 14, borderWidth: 0.5, borderColor: "rgba(255,255,255,0.2)" },
+  delegationBtnReject: { minHeight: 44, minWidth: 44, justifyContent: "center", backgroundColor: "rgba(255,255,255,0.1)", paddingHorizontal: 14, paddingVertical: 6, borderRadius: 14, borderWidth: 0.5, borderColor: "rgba(255,255,255,0.2)" },
   delegationBtnRejectText: { fontSize: 13, fontWeight: "600", color: C.muted, fontFamily: FONT },
 });

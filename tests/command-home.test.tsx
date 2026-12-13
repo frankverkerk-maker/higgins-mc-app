@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nl } from "../lib/i18n/nl";
 import {
-  commandChatPrefill, commandHomeCopy, isCommandAuthError, parseApprovalOutcome,
+  commandChatPrefill, commandHomeCopy, commandWeatherIcon, isCommandAuthError, parseApprovalOutcome,
   parseCloudReachability, parseCommandApprovals, parseCommandDailyBrief, parseCommandMorningBrief,
   performCommandApproval, readCommandCloudHealth, reconcileCommandApprovals,
 } from "../lib/command-home-state";
@@ -14,7 +14,10 @@ const fixture = vi.hoisted(() => ({
   daily: { data: undefined as unknown, isLoading: true, isSuccess: false, isError: false, error: null as unknown },
   mutate: vi.fn(), invalidate: vi.fn(), push: vi.fn(), buttons: [] as any[],
   effects: [] as Array<() => void | (() => void)>, cleanup: [] as Array<() => void>, animationStop: vi.fn(),
+  animationStart: vi.fn(),
   mutationOptions: null as unknown, approvalInput: null as unknown,
+  storage: new Map<string, string>(), storageFailure: false, owner: "synthetic-owner-A", epoch: 0, authGeneration: 0,
+  session: vi.fn(), listeners: new Set<() => void>(),
 }));
 // SSR supplies the real React hook state/refs. Effects are explicitly activated
 // only in handler/lifecycle tests; this is not a browser or native mount claim.
@@ -36,7 +39,7 @@ vi.mock("react-native", () => {
     Platform: { OS: "web" }, StyleSheet: { create: (value: any) => value },
     Animated: {
       Value: class { constructor(_: number) {} }, View,
-      loop: () => ({ start: vi.fn(), stop: fixture.animationStop }), sequence: vi.fn(), timing: vi.fn(),
+      loop: () => ({ start: fixture.animationStart, stop: fixture.animationStop }), sequence: vi.fn(), timing: vi.fn(),
     },
     useWindowDimensions: () => ({ width: 390, fontScale: 1 }),
   };
@@ -47,7 +50,19 @@ vi.mock("@/components/app-background", () => ({ AppBackground: ({ children }: an
 vi.mock("@/components/higgins-avatar", () => ({ HigginsAvatar: () => null }));
 vi.mock("@/components/language-switcher", () => ({ LanguageSwitcher: () => null }));
 vi.mock("@/app/onboarding", () => ({ USER_NAME_KEY: "fixture-name-key" }));
-vi.mock("@react-native-async-storage/async-storage", () => ({ default: { getItem: vi.fn(async () => null) } }));
+vi.mock("@react-native-async-storage/async-storage", () => ({ default: {
+  getItem: vi.fn(async (key: string) => fixture.storage.get(key) ?? null),
+  setItem: vi.fn(async (key: string, value: string) => { if (fixture.storageFailure) throw new Error("synthetic storage failure"); fixture.storage.set(key, value); }),
+} }));
+vi.mock("@/lib/command-task-runtime", () => ({ commandSession: fixture.session }));
+vi.mock("@/lib/_core/auth", () => ({
+  getAuthGeneration: () => fixture.authGeneration,
+  subscribeAuthChanges: (listener: () => void) => { fixture.listeners.add(listener); return () => fixture.listeners.delete(listener); },
+}));
+vi.mock("@/lib/mc-device-session-runtime", () => ({ mcDeviceSessions: {
+  getSessionEpoch: () => fixture.epoch,
+  subscribeSessionChanges: (listener: () => void) => { fixture.listeners.add(listener); return () => fixture.listeners.delete(listener); },
+} }));
 vi.mock("expo-haptics", () => ({ impactAsync: vi.fn(), notificationAsync: vi.fn() }));
 vi.mock("@/lib/language-provider", () => ({ useLanguage: () => ({ t: nl, language: "nl" }) }));
 vi.mock("@/lib/mobile-layout", async () => import("../lib/mobile-layout"));
@@ -76,8 +91,10 @@ function success(query: typeof fixture.approvals, data: unknown) {
 
 beforeEach(() => {
   fixture.buttons = [];
-  fixture.effects = []; fixture.cleanup = []; fixture.animationStop.mockReset();
+  fixture.effects = []; fixture.cleanup = []; fixture.animationStop.mockReset(); fixture.animationStart.mockReset();
   fixture.mutationOptions = null; fixture.approvalInput = null;
+  fixture.storage.clear(); fixture.storageFailure = false; fixture.owner = "synthetic-owner-A"; fixture.epoch = 0; fixture.authGeneration = 0;
+  fixture.listeners.clear(); fixture.session.mockReset().mockImplementation(async () => ({ owner: fixture.owner, headers: { "x-higgins-device-session": "synthetic fixture" } }));
   fixture.mutate.mockReset(); fixture.invalidate.mockReset(); fixture.push.mockReset();
   fixture.invalidate.mockResolvedValue(undefined);
   for (const query of [fixture.approvals, fixture.brief, fixture.daily]) {
@@ -87,6 +104,7 @@ beforeEach(() => {
 
 afterEach(() => {
   fixture.cleanup.reverse().forEach(cleanup => cleanup());
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -179,6 +197,49 @@ describe("Command home: real screen with isolated boundary fixtures", () => {
     expect(html).toContain(daily.quote.text);
     expect(html).not.toContain("undefined");
   });
+  it("accepts the actual MC nullable news contract and preserves its quote", () => {
+    const mc = { weather: null, worldNews: null, techNews: null, quote: { text: "MC wire quote", author: "MC wire author" } };
+    success(fixture.daily, mc);
+    const parsed = parseCommandDailyBrief(mc);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.worldNews).toEqual([]);
+    expect(parsed?.techNews).toEqual([]);
+    const html = renderToStaticMarkup(<DashboardScreen />);
+    expect(html).toContain(mc.quote.text);
+    expect(html).toContain(mc.quote.author);
+    expect(html).toContain("Niet beschikbaar in de MC-gegevensbron.");
+    expect(html).not.toContain(commandHomeCopy("nl").contract);
+    expect(html).not.toContain(commandHomeCopy("nl").unavailable);
+  });
+  it("distinguishes actual weather-source failure from an unconnected source and retains the quote", () => {
+    success(fixture.daily, { weather: null, worldNews: null, techNews: null,
+      quote: daily.quote, weatherSource: { provider: "open-meteo", status: "unavailable", error: "WEATHER_TIMEOUT" } });
+    const html = renderToStaticMarkup(<DashboardScreen />);
+    expect(html).toContain(commandHomeCopy("nl").weatherUnavailable);
+    expect(html).toContain(daily.quote.text);
+    expect(html).not.toContain(commandHomeCopy("nl").contract);
+  });
+  it.each(["sunny", "partly-sunny", "cloudy", "rainy", "snow", "thunderstorm"])("renders semantic MC weather icon %s as an actual symbol", icon => {
+    expect(commandWeatherIcon(icon)).not.toBe(icon);
+    success(fixture.daily, { ...daily, weather: { ...weather, icon } });
+    expect(renderToStaticMarkup(<DashboardScreen />)).toContain(commandWeatherIcon(icon));
+  });
+  it("keeps the quote section visible on an actual daily transport failure", () => {
+    Object.assign(fixture.daily, { isLoading: false, isError: true, error: new Error("fixture network failure") });
+    const html = renderToStaticMarkup(<DashboardScreen />);
+    expect(html).toContain("Spreuk van de dag");
+    expect(html).toContain(commandHomeCopy("nl").unavailable);
+  });
+  it("shows local device-session denial as authentication with a working existing Settings action", () => {
+    Object.assign(fixture.brief, { isLoading: false, isError: true, error: new Error("MC_DEVICE_SESSION_REQUIRED") });
+    const html = renderToStaticMarkup(<DashboardScreen />);
+    expect(html).toContain(commandHomeCopy("nl").auth);
+    const connect = fixture.buttons.find(button => button.accessibilityLabel === "MC veilig koppelen");
+    expect(connect).toBeDefined();
+    connect.onPress();
+    expect(fixture.push).toHaveBeenCalledWith("/settings");
+    expect(fixture.mutate).not.toHaveBeenCalled();
+  });
   it.each([
     "qcDailyBrief", "qcPlanMeeting", "qcSendReport", "qcDelegateEmail", "qcSearchInfo", "qcQuickAction",
   ] as const)("prefills the existing chat route for quick action %s without sending", key => {
@@ -259,6 +320,7 @@ describe("Command real handlers and explicitly controlled lifecycle effects", ()
     const reject = fixture.buttons.find(button => button.accessibilityLabel?.startsWith(`${nl.dashboard.reject}:`));
     const pending = approve.onPress();
     await reject.onPress();
+    for (let index = 0; index < 32; index++) await Promise.resolve();
     expect(fixture.mutate).toHaveBeenCalledTimes(1);
     fixture.cleanup.reverse().forEach(cleanup => cleanup()); fixture.cleanup = [];
     resolve({ success: true, approvalId: approval.id, action: "approve" });
@@ -355,6 +417,16 @@ describe("Command production parsers and approval state", () => {
     expect(isCommandAuthError({ code: "FORBIDDEN" })).toBe(true);
     expect(isCommandAuthError({ mcCloudReachable: true })).toBe(false);
   });
+  it("recognizes exact local device-session errors through real tRPC cause wrapping, not arbitrary prose", () => {
+    const cause = new Error("MC_DEVICE_SESSION_REQUIRED");
+    expect(isCommandAuthError(cause)).toBe(true);
+    expect(isCommandAuthError(new Error("MC_DEVICE_SESSION_REQUIRED", { cause }))).toBe(true);
+    expect(isCommandAuthError({ cause: { cause } })).toBe(true);
+    expect(isCommandAuthError(new Error("network error mentioning MC_DEVICE_SESSION_REQUIRED incident"))).toBe(false);
+    expect(isCommandAuthError(new Error("MC_CLOUD_UNAVAILABLE"))).toBe(false);
+    const cyclic: Record<string, unknown> = {}; cyclic.cause = cyclic;
+    expect(isCommandAuthError(cyclic)).toBe(false);
+  });
   it("parses only renderable morning and daily data, not objects masquerading as text", () => {
     expect(parseCommandMorningBrief({ brief: "Fixture brief" })).toEqual({ brief: "Fixture brief", date: undefined, generatedAt: undefined });
     expect(parseCommandMorningBrief({ brief: {} })).toBeNull();
@@ -370,5 +442,67 @@ describe("Command production parsers and approval state", () => {
     expect(copy.auth).not.toBe(copy.unavailable);
     expect(copy.cloudNote).toMatch(/MC/);
     expect(copy.examples.length).toBeGreaterThan(15);
+  });
+});
+
+// Audit regressions: actual Dashboard handlers, no product layer substituted.
+describe("audit: approval restart and stale-owner callbacks", () => {
+  it("does not send the same unknown-ACK approval again after a fresh Dashboard mount", async () => {
+    success(fixture.approvals, [approval]);
+    fixture.mutate.mockRejectedValue(new Error("synthetic lost acknowledgement"));
+    renderToStaticMarkup(<DashboardScreen />);
+    activateScreenEffects();
+    await fixture.buttons.find(button => button.accessibilityLabel?.startsWith(`${nl.dashboard.approve}:`)).onPress();
+    fixture.cleanup.reverse().forEach(cleanup => cleanup()); fixture.cleanup = [];
+    fixture.effects = []; fixture.buttons = [];
+    renderToStaticMarkup(<DashboardScreen />);
+    activateScreenEffects();
+    const secondButton = fixture.buttons.find(button => button.accessibilityLabel?.startsWith(`${nl.dashboard.approve}:`));
+    if (secondButton) await secondButton.onPress();
+    expect(fixture.mutate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("audit: durable preflight and owner fences", () => {
+  it("sends no approval mutation when the durable claim cannot be written", async () => {
+    success(fixture.approvals, [approval]); fixture.storageFailure = true;
+    renderToStaticMarkup(<DashboardScreen />); activateScreenEffects();
+    await fixture.buttons.find(button => button.accessibilityLabel?.startsWith(`${nl.dashboard.approve}:`)).onPress();
+    expect(fixture.mutate).not.toHaveBeenCalled(); expect(fixture.invalidate).not.toHaveBeenCalled();
+  });
+  it.each(["owner", "auth", "ABA"])("ignores the held A approval acknowledgement after %s lifecycle change", async kind => {
+    success(fixture.approvals, [approval]);
+    let resolve!: (value: unknown) => void;
+    fixture.mutate.mockImplementation(() => new Promise(done => { resolve = done; }));
+    renderToStaticMarkup(<DashboardScreen />); activateScreenEffects();
+    const pending = fixture.buttons.find(button => button.accessibilityLabel?.startsWith(`${nl.dashboard.approve}:`)).onPress();
+    for (let index = 0; index < 40; index++) await Promise.resolve();
+    expect(fixture.mutate).toHaveBeenCalledTimes(1);
+    if (kind === "auth") fixture.authGeneration += 1;
+    else { fixture.owner = kind === "ABA" ? "synthetic-owner-A" : "synthetic-owner-B"; fixture.epoch += kind === "ABA" ? 2 : 1; }
+    resolve({ success: true, approvalId: approval.id, action: "approve" }); await pending;
+    expect(fixture.invalidate).not.toHaveBeenCalled();
+    const stored = [...fixture.storage.values()].map(value => JSON.parse(value));
+    expect(stored.flatMap(record => record.attempts ?? []).every(attempt => attempt.state !== "confirmed")).toBe(true);
+  });
+  it("does not dispatch a rendered A card after the MC owner changed before the tap", async () => {
+    success(fixture.approvals, [approval]); renderToStaticMarkup(<DashboardScreen />); activateScreenEffects();
+    fixture.owner = "synthetic-owner-B"; fixture.epoch += 1;
+    await fixture.buttons.find(button => button.accessibilityLabel?.startsWith(`${nl.dashboard.approve}:`)).onPress();
+    expect(fixture.mutate).not.toHaveBeenCalled();
+  });
+});
+
+describe("actual reduced-motion preference", () => {
+  it("does not start the Command pulse under reduced motion", () => {
+    vi.stubGlobal("window", { matchMedia: () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }) });
+    renderToStaticMarkup(<DashboardScreen />); activateScreenEffects();
+    expect(fixture.animationStart).not.toHaveBeenCalled();
+  });
+  it("does not start any real TypingDots loop under reduced motion", async () => {
+    vi.stubGlobal("window", { matchMedia: () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }) });
+    const { TypingDots } = await import("../components/typing-dots");
+    renderToStaticMarkup(<TypingDots />); activateScreenEffects();
+    expect(fixture.animationStart).not.toHaveBeenCalled();
   });
 });

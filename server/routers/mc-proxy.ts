@@ -9,7 +9,7 @@
  * - Na 3 opeenvolgende fouten → OPEN state (30s cooldown)
  * - In OPEN state → SERVICE_UNAVAILABLE, nooit lokale uitvoering
  * - Na cooldown → HALF_OPEN state (probeert 1 request)
- * - Bij succes → CLOSED state (normaal proxyen)
+ * - Bij twee opeenvolgende readsuccessen → CLOSED state (normaal proxyen)
  * ============================================================================
  */
 import { z } from "zod";
@@ -17,6 +17,7 @@ import { TRPCError } from "@trpc/server";
 import type { TrpcContext } from "../_core/context";
 import superjson from "superjson";
 import { router, publicProcedure } from "../_core/trpc";
+import { readBoundedJson, MAX_PROXY_BYTES, MAX_STATUS_BYTES, MAX_PROXY_CONCURRENCY, MAX_PDF_BYTES } from "../server-boundary-policy";
 
 const MC_ORIGIN = "https://higgins-dash-bbdpujw2.manus.space";
 const MC_BASE = `${MC_ORIGIN}/api/trpc`;
@@ -31,6 +32,30 @@ export function unwrapTrpcResponse(payload: any): any {
   return payload;
 }
 
+// Validate transport only, not invented business-output fields. Preserve null,
+// dates, undefined, maps/sets and SuperJSON's referential equality annotations.
+const annotation = z.union([
+  z.enum(["number", "undefined", "bigint", "regexp", "Date", "Error", "URL", "map", "set"]),
+  z.tuple([z.enum(["typed-array", "class", "symbol", "custom"]), z.string()]),
+]);
+const annotationTree: z.ZodType<any> = z.lazy(() => z.union([
+  z.tuple([annotation]),
+  z.tuple([annotation, z.record(z.string(), annotationTree)]),
+  z.record(z.string(), annotationTree),
+]));
+const equalityMap = z.record(z.string(), z.array(z.string()));
+const strictSuccessEnvelope = z.object({ result: z.object({ data: z.object({
+  json: z.unknown(),
+  meta: z.object({
+    values: annotationTree.optional(),
+    referentialEqualities: z.union([equalityMap, z.tuple([z.array(z.string())]), z.tuple([z.array(z.string()), equalityMap])]).optional(),
+  }).strict().optional(),
+}).refine(data => Object.prototype.hasOwnProperty.call(data, "json")) }) });
+const pdfBase64 = z.string().refine(value => {
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  return value.length % 4 === 0 && value.length / 4 * 3 - padding <= MAX_PDF_BYTES;
+}, { message: "PDF_TOO_LARGE_OR_INVALID" });
+
 // Only the existing MC cloud may execute these procedures. No local engine fallback.
 type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
@@ -39,76 +64,92 @@ const circuitBreaker = {
   failureCount: 0,
   lastFailureTime: 0,
   successCount: 0,
+  generation: 0,
+  probeInFlight: false,
   // Configuration
   failureThreshold: 3,       // Open after 3 consecutive failures
   cooldownMs: 30_000,        // 30 seconds before trying again
   halfOpenSuccessThreshold: 2, // 2 successes in HALF_OPEN → CLOSED
 };
 
-function shouldProxy(): boolean {
-  const now = Date.now();
+type CircuitTicket = { generation: number; probe: boolean };
+let activeRequests = 0;
 
-  if (circuitBreaker.state === "CLOSED") return true;
-
-  if (circuitBreaker.state === "OPEN") {
-    // Check if cooldown has passed
-    if (now - circuitBreaker.lastFailureTime >= circuitBreaker.cooldownMs) {
-      circuitBreaker.state = "HALF_OPEN";
-      circuitBreaker.successCount = 0;
-      console.log("[MC-Proxy] Circuit breaker → HALF_OPEN (cooldown expired)");
-      return true;
-    }
-    return false; // Still in cooldown
+function reserveProxy(method: "GET" | "POST"): CircuitTicket {
+  if (activeRequests >= MAX_PROXY_CONCURRENCY) {
+    throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "MC_REQUEST_CAPACITY_EXCEEDED" });
   }
-
-  // HALF_OPEN — allow requests through
-  return true;
+  if (circuitBreaker.state === "OPEN") {
+    if (method !== "GET" || Date.now() - circuitBreaker.lastFailureTime < circuitBreaker.cooldownMs) throw unavailable();
+    circuitBreaker.state = "HALF_OPEN";
+    circuitBreaker.successCount = 0;
+    circuitBreaker.generation++;
+    console.log("[MC-Proxy] Circuit breaker → HALF_OPEN");
+  }
+  const probe = circuitBreaker.state === "HALF_OPEN";
+  if (probe && (method !== "GET" || circuitBreaker.probeInFlight)) throw unavailable();
+  if (probe) circuitBreaker.probeInFlight = true;
+  activeRequests++;
+  return { generation: circuitBreaker.generation, probe };
 }
 
-function recordSuccess(): void {
-  if (circuitBreaker.state === "HALF_OPEN") {
+function currentTicket(ticket: CircuitTicket): boolean {
+  return ticket.generation === circuitBreaker.generation;
+}
+
+function assertCurrent(ticket: CircuitTicket): void {
+  if (!currentTicket(ticket)) throw unavailable();
+}
+
+function recordSuccess(ticket: CircuitTicket): void {
+  assertCurrent(ticket);
+  if (ticket.probe && circuitBreaker.state === "HALF_OPEN") {
     circuitBreaker.successCount++;
     if (circuitBreaker.successCount >= circuitBreaker.halfOpenSuccessThreshold) {
       circuitBreaker.state = "CLOSED";
       circuitBreaker.failureCount = 0;
+      circuitBreaker.probeInFlight = false;
+      circuitBreaker.generation++;
       console.log("[MC-Proxy] Circuit breaker → CLOSED (recovered)");
-      notifyCircuitBreakerRecovered();
+      void notifyCircuitBreakerRecovered();
     }
   } else if (circuitBreaker.state === "CLOSED") {
     circuitBreaker.failureCount = 0; // Reset on success
   }
 }
 
-function recordFailure(): void {
+function recordFailure(ticket: CircuitTicket): void {
+  if (!currentTicket(ticket)) return;
   circuitBreaker.failureCount++;
   circuitBreaker.lastFailureTime = Date.now();
-  const wasOpen = circuitBreaker.state === "OPEN";
-
-  if (circuitBreaker.state === "HALF_OPEN") {
+  if (ticket.probe || circuitBreaker.failureCount >= circuitBreaker.failureThreshold) {
     circuitBreaker.state = "OPEN";
-    console.log("[MC-Proxy] Circuit breaker → OPEN (half-open request failed)");
-    if (!wasOpen) notifyCircuitBreakerOpen();
-  } else if (circuitBreaker.failureCount >= circuitBreaker.failureThreshold) {
-    circuitBreaker.state = "OPEN";
-    console.log(`[MC-Proxy] Circuit breaker → OPEN (${circuitBreaker.failureCount} consecutive failures)`);
-    if (!wasOpen) notifyCircuitBreakerOpen();
+    circuitBreaker.successCount = 0;
+    circuitBreaker.probeInFlight = false;
+    circuitBreaker.generation++;
+    console.log("[MC-Proxy] Circuit breaker → OPEN");
+    void notifyCircuitBreakerOpen();
   }
 }
 
 // Push notification when circuit breaker opens
 async function notifyCircuitBreakerOpen(): Promise<void> {
+  const generation = circuitBreaker.generation;
+  const failureCount = circuitBreaker.failureCount;
   try {
     // Dynamic import to avoid circular dependency
     const { pushTokenStore, sendExpoPushNotifications } = await import("../push-service");
+    if (generation !== circuitBreaker.generation || circuitBreaker.state !== "OPEN") return;
     const tokens = Array.from(pushTokenStore.values()).map(r => r.token);
     if (tokens.length === 0) return;
-    await sendExpoPushNotifications(tokens, {
+    const tickets = await sendExpoPushNotifications(tokens, {
       title: "⚠️ MC-Cloud Onbereikbaar",
-      body: `Circuit breaker OPEN — ${circuitBreaker.failureCount} opeenvolgende fouten. MC-opdrachten tijdelijk niet beschikbaar; geen lokale uitvoering.`,
+      body: `Circuit breaker OPEN — ${failureCount} opeenvolgende fouten. MC-opdrachten tijdelijk niet beschikbaar; geen lokale uitvoering.`,
       data: { type: "circuit_breaker", state: "OPEN" },
       channelId: "higgins-system",
     });
-    console.log("[MC-Proxy] Push notification sent: circuit breaker OPEN");
+    const accepted = tickets.filter(ticket => ticket.status === "ok" && !!ticket.id).length;
+    console.log("[MC-Proxy] Push outcome", { accepted, failed: tokens.length - accepted });
   } catch (err: any) {
     console.error("[MC-Proxy] Failed to send circuit breaker push");
   }
@@ -116,17 +157,20 @@ async function notifyCircuitBreakerOpen(): Promise<void> {
 
 // Push notification when circuit breaker recovers
 async function notifyCircuitBreakerRecovered(): Promise<void> {
+  const generation = circuitBreaker.generation;
   try {
     const { pushTokenStore, sendExpoPushNotifications } = await import("../push-service");
+    if (generation !== circuitBreaker.generation || circuitBreaker.state !== "CLOSED") return;
     const tokens = Array.from(pushTokenStore.values()).map(r => r.token);
     if (tokens.length === 0) return;
-    await sendExpoPushNotifications(tokens, {
+    const tickets = await sendExpoPushNotifications(tokens, {
       title: "✅ MC-Cloud Hersteld",
       body: "Circuit breaker CLOSED — verbinding met MC-cloud is hersteld. Proxy werkt weer normaal.",
       data: { type: "circuit_breaker", state: "CLOSED" },
       channelId: "higgins-system",
     });
-    console.log("[MC-Proxy] Push notification sent: circuit breaker RECOVERED");
+    const accepted = tickets.filter(ticket => ticket.status === "ok" && !!ticket.id).length;
+    console.log("[MC-Proxy] Push outcome", { accepted, failed: tokens.length - accepted });
   } catch (err: any) {
     console.error("[MC-Proxy] Failed to send circuit breaker recovery push");
   }
@@ -150,7 +194,11 @@ function unavailable(): TRPCError {
   return new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "MC_CLOUD_UNAVAILABLE" });
 }
 
-function rejectUpstream(status: number): never {
+function rejectUpstream(status: number, ticket: CircuitTicket): never {
+  assertCurrent(ticket);
+  // An auth/client rejection is not a cloud failure or a successful read probe.
+  // It interrupts the required consecutive recovery-success sequence only.
+  if (ticket.probe) circuitBreaker.successCount = 0;
   if (status === 401) throw new TRPCError({ code: "UNAUTHORIZED", message: "MC_DEVICE_SESSION_REQUIRED" });
   if (status === 403) throw new TRPCError({ code: "FORBIDDEN", message: "MC_DEVICE_SESSION_FORBIDDEN" });
   // Authentication/other client rejections are not cloud availability failures.
@@ -160,7 +208,7 @@ function rejectUpstream(status: number): never {
   } as const;
   const code = clientCodes[status as keyof typeof clientCodes];
   if (code) throw new TRPCError({ code, message: "MC_REQUEST_REJECTED" });
-  if (status >= 500) recordFailure();
+  recordFailure(ticket);
   throw unavailable();
 }
 
@@ -175,7 +223,7 @@ const deviceStatusSchema = z.object({
  * Status is device proof only, NOT an owner bridge or a locally issued scope grant.
  * MC retains all owner, per-route scope and recent-authentication decisions.
  */
-async function verifyDeviceSession(token: string): Promise<void> {
+async function verifyDeviceSession(token: string, ticket: CircuitTicket): Promise<void> {
   let response: Response;
   try {
     response = await fetch(`${MC_ORIGIN}/api/device/status`, {
@@ -186,13 +234,17 @@ async function verifyDeviceSession(token: string): Promise<void> {
       signal: AbortSignal.timeout(15_000),
     });
   } catch {
-    recordFailure();
+    recordFailure(ticket);
     throw unavailable();
   }
-  if (!response.ok) rejectUpstream(response.status);
+  if (!currentTicket(ticket) || !response.ok) await response.body?.cancel().catch(() => {});
+  assertCurrent(ticket);
+  if (!response.ok) rejectUpstream(response.status, ticket);
   try {
-    if (!deviceStatusSchema.safeParse(await response.json()).success) throw unavailable();
+    if (!deviceStatusSchema.safeParse(await readBoundedJson(response, MAX_STATUS_BYTES)).success) throw unavailable();
+    assertCurrent(ticket);
   } catch {
+    recordFailure(ticket);
     throw unavailable();
   }
 }
@@ -210,44 +262,56 @@ async function proxyRequest(
     }
     token = value;
   }
-  if (!shouldProxy()) throw unavailable();
-  if (token) await verifyDeviceSession(token);
-
-  const serialized = JSON.stringify(superjson.serialize(input === undefined ? {} : input));
-  const path = `${MC_BASE}/higgins.${procedure}`;
-  let response: Response;
+  const ticket = reserveProxy(method);
   try {
-    response = await fetch(method === "GET" ? `${path}?input=${encodeURIComponent(serialized)}` : path, {
-      method,
-      headers: { "Content-Type": "application/json", ...(token ? { [DEVICE_HEADER]: token } : {}) },
-      credentials: "omit",
-      redirect: "error",
-      ...(method === "POST" ? { body: serialized } : {}),
-      signal: AbortSignal.timeout(method === "POST" ? 60_000 : 15_000),
-    });
-  } catch {
-    // No token, private response body or potentially credential-bearing error logs.
-    recordFailure();
-    throw unavailable();
+    const serialized = JSON.stringify(superjson.serialize(input === undefined ? {} : input));
+    if (Buffer.byteLength(serialized) > MAX_PROXY_BYTES) {
+      throw new TRPCError({ code: "PAYLOAD_TOO_LARGE", message: "MC_REQUEST_TOO_LARGE" });
+    }
+    if (token) await verifyDeviceSession(token, ticket);
+    assertCurrent(ticket); // An old status read must never start a late mutation.
+    const path = `${MC_BASE}/higgins.${procedure}`;
+    let response: Response;
+    try {
+      response = await fetch(method === "GET" ? `${path}?input=${encodeURIComponent(serialized)}` : path, {
+        method,
+        headers: { "Content-Type": "application/json", ...(token ? { [DEVICE_HEADER]: token } : {}) },
+        credentials: "omit",
+        redirect: "error",
+        ...(method === "POST" ? { body: serialized } : {}),
+        signal: AbortSignal.timeout(method === "POST" ? 60_000 : 15_000),
+      });
+    } catch {
+      recordFailure(ticket);
+      throw unavailable();
+    }
+    if (!currentTicket(ticket) || !response.ok) await response.body?.cancel().catch(() => {});
+    assertCurrent(ticket);
+    if (!response.ok) rejectUpstream(response.status, ticket);
+    let data: any;
+    try { data = await readBoundedJson(response, MAX_PROXY_BYTES); } catch {
+      recordFailure(ticket);
+      throw unavailable();
+    }
+    assertCurrent(ticket);
+    if (data?.error) {
+      const error = data.error.json ?? data.error;
+      rejectUpstream(error.data?.httpStatus ?? 500, ticket);
+    }
+    let result: any;
+    try {
+      strictSuccessEnvelope.parse(data);
+      result = unwrapTrpcResponse(data);
+    } catch {
+      recordFailure(ticket);
+      throw unavailable();
+    }
+    recordSuccess(ticket);
+    return result;
+  } finally {
+    activeRequests--;
+    if (ticket.probe && currentTicket(ticket)) circuitBreaker.probeInFlight = false;
   }
-  if (!response.ok) rejectUpstream(response.status);
-  let data: any;
-  try { data = await response.json(); } catch {
-    recordFailure();
-    throw unavailable();
-  }
-  if (data?.error) {
-    // Keep tRPC auth errors intact even if a gateway returned an HTTP 200 envelope.
-    const error = data.error.json ?? data.error;
-    rejectUpstream(error.data?.httpStatus ?? 500);
-  }
-  let result: any;
-  try { result = unwrapTrpcResponse(data); } catch {
-    recordFailure();
-    throw unavailable();
-  }
-  recordSuccess();
-  return result;
 }
 
 function proxyQuery(procedure: string, input: unknown, ctx: TrpcContext): Promise<any> {
@@ -274,9 +338,12 @@ export async function checkMcCloudHealth(): Promise<{
   try {
     const resp = await fetch(`https://higgins-dash-bbdpujw2.manus.space/api/health`, {
       method: "GET",
+      credentials: "omit",
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
     reachable = resp.ok;
+    await resp.body?.cancel().catch(() => {});
     // Health reachability is not proof that authenticated procedures recovered.
     // Observing it must never advance the breaker or send recovery notifications.
   } catch {
@@ -386,7 +453,7 @@ export const mcProxyRouter = router({
 
   uploadPdf: publicProcedure
     .input(z.object({
-      base64: z.string().optional(),
+      base64: pdfBase64.optional(),
       url: z.string().optional(),
       fileName: z.string().optional(),
       instruction: z.string().optional(),

@@ -493,9 +493,19 @@
 
 ## 13 december: definitieve MC-return, daarna gegevensherstel en audit
 - [x] Gedeeld MC-returncontract v1 ontvangen; vaste CC-client/callback, bestaande GH-RP, exacte postMessage-origin/source en eenmalige PKCE-uitwisseling. Geen tweede issuer/app/backend of tweede persoonslogin.
-- [ ] Bestaande CC volledig geverifieerde sessieschrijver, refresh-single-flight en raceveilige logout; CC-accountcache is geen MC-ownerautoriteit.
-- [ ] Additive automatische returnmodus op de bestaande GH-Pages settings; oude app, assets en onafhankelijke main behouden.
-- [ ] Echte client-/helperregressies, veilige volledige suites, tsc/web/serverbuild en geïsoleerde mobiele schermchecks; daarna geteste checkpoint/GitHub/Publicatie met echte ontvangstbewijzen.
-- [ ] EERST bovenstaande lopende aanmeldkoppeling afmaken. DAARNA direct Franks screenshot onderzoeken: 'Unable to load. Data has not been confirmed.' bij briefing/weer/approvals en niet opgehaalde dagquote. Geen echte gegevens door demo's vervangen en Cloud Online niet als functieacceptatie gebruiken.
-- [ ] Aansluitend uitgebreide duurzame ketenaudit uitvoeren en bevestigde defecten proactief herstellen; fysieke biometrie/iPhone/provideracceptatie blijft apart van simulatiebewijs.
+- [x] Bestaande CC volledig geverifieerde sessieschrijver, refresh-single-flight en raceveilige logout; CC-accountcache is geen MC-ownerautoriteit.
+- [x] Additive automatische returnmodus op de bestaande GH-Pages settings; oude app, assets en onafhankelijke main behouden.
+- [x] Echte client-/helperregressies, tweemaal 707 PASS in 40 bestanden zonder failures/skips, tsc/web/serverbuild exit 0; CC5e en RP1228 werkelijk gepubliceerd. MC-coördinator bevestigt 14:37–14:38 technisch livecontract/CORS/persistente owner-reader en echte owner-only GET 200. Fysieke FaceID-uitgifte blijft apart onbewezen.
+- [x] Returnfase eerst afgerond; daarna screenshot-/gegevensdefecten hersteld: drie onafhankelijke transportlinks, exacte lokale aanmeldfouten, nullable nieuwsvelden en altijd zichtbare dagquote. Locatie als string, semantische weersymbolen en eerlijke bronstatus/attributie; geen generator- of demofallback.
+- [x] Acht read-only domeinaudits en zes afgebakende reparatieunits afgerond. Durable refresh-/approvalclaims, owner-QueryClient/remount, rootboot, queued account/legacywrites, chatmedia, servergrenzen en persoonlijke pushtransport gerepareerd. CC21 blijft gedeeltelijk en de vijf externe gates blijven expliciet open.
 - Historisch: de 0780-CC-versie is werkelijk gepubliceerd op 13 december 11:07; de eerder open publicatiecheckbox bovenaan betreft die oude fase en betekent niet dat deze nieuwe returncode al live is.
+
+## 13 december: finale auditacceptatie en bronopslag
+- [x] Werkelijk frozen-pnpm geïnstalleerd: expo-device 8.0.10 / document-picker 14.0.8, Expo54 behouden; geen SDK-mismatches. Verouderde npm-lock verwijderd en blijvende canonical-installerregressie toegevoegd.
+- [x] Nieuwe brede browsercontrole vond de onpaired Towerconceptregressie; drie blijvende tests eerst rood, daarna groen. Routeconcept wordt eenmalig geconsumeerd; persoonlijke verzending blijft geverifieerd en ownerwissel wist concepten.
+- [x] Laatste functionele bron tweemaal volledig getest: elk 54 bestanden / 1015 PASS / 0 FAIL/SKIP/TODO; TypeScript, web- en serverbuild exit 0. Exacte bronfreeze en commando’s: `/tmp/higgins-audit-final-20261213-1545`.
+- [x] Verse echte Expo-webexport: 30 hoofdroute/formaatgevallen en 10 reduced-motiongevallen; geen paginafouten, overflow, te kleine gemeten controls of echte API-/POST-effecten. De vijf Towerconceptgevallen zijn groen. Geen fysieke iPhone/Safari/Face ID/audio/push-PASS.
+- [x] Exacte actuele MC-bronoverdracht afb2 voor audio/approval gelezen: MC5MiB JSON versus10MiB picked-file-cap, ontbrekende duur-/codecgrenzen, proceslokale pending-Map zonder objectownerfilter en andere SQL-beslisstore. Geen extra grants, serveruitvoering of fake receipt.
+- [x] Laatste dependency-securityscan opnieuw zonder bruikbaar resultaat: raw exit137 / 0 stdout/stderrbytes; security blijft onbekend, geen kwetsbaarheidsvrijclaim.
+- Exacte normale Manus-main-/GitHub-samenwerkingsbranchreceipts worden na ontvangst in het auditrapport vastgelegd; onafhankelijke GitHub-main en RP1228 blijven behouden.
+- [ ] Nieuwe CC-publicatie wacht op Franks bestaande onbeantwoorde publicatiekaart; geen nieuwe publicatie gestart. MCafb2-auto-publicatie alleen ingediend, geen completion-/liveforecastbewijs.

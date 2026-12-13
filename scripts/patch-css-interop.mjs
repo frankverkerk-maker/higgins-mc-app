@@ -1,100 +1,53 @@
-/**
- * patch-css-interop.mjs
- *
- * Fixt een bug in react-native-css-interop@0.2.x waarbij aspectRatio.ratio
- * undefined kan zijn, wat leidt tot een Metro crash:
- * "Cannot read properties of undefined (reading '0')"
- *
- * Wordt automatisch uitgevoerd via postinstall in package.json.
+/** Required Metro guards for the existing react-native-css-interop@0.2.1.
+ * Missing inputs, unrecognized source and unsuccessful writes fail the build.
+ * Import is effect-free; the CLI retains existing postinstall/build behavior.
  */
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
-import { resolve, dirname } from "path";
-import { fileURLToPath } from "url";
+const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "../node_modules/react-native-css-interop");
+const guards = [
+  ["if (aspectRatio.ratio[0] === aspectRatio.ratio[1])", "if (aspectRatio.ratio && aspectRatio.ratio[0] === aspectRatio.ratio[1])"],
+  ['return aspectRatio.ratio.join(" / ");', 'return aspectRatio.ratio ? aspectRatio.ratio.join(" / ") : "1";'],
+];
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const filePath = resolve(
-  __dirname,
-  "../node_modules/react-native-css-interop/dist/css-to-rn/parseDeclaration.js"
-);
-
-// ---------------------------------------------------------------------------
-// FIX (production web build): Pre-create the react-native-css-interop/.cache
-// directory and ALL platform placeholder files BEFORE Metro starts.
-//
-// The metro plugin (dist/metro/index.js) only writes empty placeholders for
-// ios/android/native/macos/windows on startup, but NOT for web.css. web.css is
-// written later during bundling. In a clean Docker build Metro tries to compute
-// the SHA-1 of .cache/web.css before it exists, crashing with:
-//   "Failed to get the SHA-1 for: .../react-native-css-interop/.cache/web.css"
-//
-// Creating the file ahead of time (idempotent) makes the path resolvable so
-// Metro can hash it; the plugin overwrites it with real CSS during export.
-// ---------------------------------------------------------------------------
-try {
-  const cacheDir = resolve(
-    __dirname,
-    "../node_modules/react-native-css-interop/.cache"
-  );
-  mkdirSync(cacheDir, { recursive: true });
+export function patchCssInterop(directory = packageDir) {
+  const metadata = JSON.parse(readFileSync(resolve(directory, "package.json"), "utf8"));
+  if (metadata.version !== "0.2.1") throw new Error("CSS_INTEROP_UNSUPPORTED_VERSION");
+  const target = resolve(directory, "dist/css-to-rn/parseDeclaration.js");
+  const original = readFileSync(target, "utf8");
+  let content = original;
+  for (const [before, after] of guards) {
+    if (content.includes(before)) content = content.split(before).join(after);
+    if (!content.includes(after) || content.includes(before)) throw new Error("CSS_INTEROP_REQUIRED_GUARD_MISSING");
+  }
+  if (content !== original) writeFileSync(target, content, "utf8");
+  const installed = readFileSync(target, "utf8");
+  for (const [before, after] of guards) {
+    if (!installed.includes(after) || installed.includes(before)) throw new Error("CSS_INTEROP_FINAL_ASSERTION_FAILED");
+  }
+  // Keep all currently needed placeholders. Never overwrite real generated CSS.
+  // Metro hashes web.css before its own plugin creates it on a clean build.
+  const cache = resolve(directory, ".cache"); mkdirSync(cache, { recursive: true });
   const placeholders = {
     "web.css": "/* placeholder created by patch-css-interop; overwritten during build */\n",
-    "ios.js": "",
-    "android.js": "",
-    "native.js": "",
-    "macos.js": "",
-    "windows.js": "",
-    "ios.map": "",
+    "ios.js": "", "android.js": "", "native.js": "", "macos.js": "", "windows.js": "", "ios.map": "",
   };
-  for (const [name, contents] of Object.entries(placeholders)) {
-    const p = resolve(cacheDir, name);
-    if (!existsSync(p)) {
-      writeFileSync(p, contents, "utf8");
-      console.log(`\u2705 patch-css-interop: cache placeholder aangemaakt (${name})`);
-    }
+  for (const [name, value] of Object.entries(placeholders)) {
+    const path = resolve(cache, name);
+    if (!existsSync(path)) writeFileSync(path, value, { encoding: "utf8", flag: "wx" });
+    if (!statSync(path).isFile()) throw new Error("CSS_INTEROP_CACHE_ASSERTION_FAILED");
   }
-  console.log("\u2705 patch-css-interop: .cache placeholders gereed");
-} catch (cacheErr) {
-  console.warn(
-    "\u26a0\ufe0f  patch-css-interop: kon .cache niet voorbereiden:",
-    cacheErr.message
-  );
+  return { version: metadata.version, guards: guards.length, placeholders: Object.keys(placeholders).length };
 }
 
-try {
-  let content = readFileSync(filePath, "utf8");
-
-  // Patch 1: null-check vóór aspectRatio.ratio[0] toegang
-  const before1 = `if (aspectRatio.ratio[0] === aspectRatio.ratio[1])`;
-  const after1 = `if (aspectRatio.ratio && aspectRatio.ratio[0] === aspectRatio.ratio[1])`;
-
-  // Patch 2: null-check vóór aspectRatio.ratio.join()
-  const before2 = `return aspectRatio.ratio.join(" / ");`;
-  const after2 = `return aspectRatio.ratio ? aspectRatio.ratio.join(" / ") : "1";`;
-
-  let patched = false;
-
-  if (content.includes(before1)) {
-    content = content.replace(before1, after1);
-    patched = true;
-    console.log("✅ patch-css-interop: Patch 1 toegepast (ratio null-check)");
-  } else {
-    console.log("ℹ️  patch-css-interop: Patch 1 al aanwezig of niet nodig");
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const result = patchCssInterop();
+    console.log(`patch-css-interop: verified version=${result.version} guards=${result.guards} placeholders=${result.placeholders}`);
+  } catch {
+    console.error("patch-css-interop: required version, guards or cache could not be verified; build stopped");
+    process.exitCode = 1;
   }
-
-  if (content.includes(before2)) {
-    content = content.replace(before2, after2);
-    patched = true;
-    console.log("✅ patch-css-interop: Patch 2 toegepast (ratio.join null-check)");
-  } else {
-    console.log("ℹ️  patch-css-interop: Patch 2 al aanwezig of niet nodig");
-  }
-
-  if (patched) {
-    writeFileSync(filePath, content, "utf8");
-    console.log("✅ patch-css-interop: parseDeclaration.js succesvol gepatcht");
-  }
-} catch (err) {
-  // Stil falen als het bestand niet bestaat (andere versie of al gefixt)
-  console.warn("⚠️  patch-css-interop: Kon niet patchen:", err.message);
 }

@@ -1,7 +1,7 @@
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import * as Auth from "./_core/auth";
-import { apiCall, exchangeOAuthCode, getMe } from "./_core/api";
+import { apiCall, exchangeOAuthCode } from "./_core/api";
 
 const KEY = "cc.oauth.transaction.v1";
 const NATIVE_CALLBACK = "manushigginsmcapp://oauth/callback";
@@ -63,16 +63,15 @@ export async function completeNativeOAuth(params: CallbackParams, signal?: Abort
   if (!current()) throw new Error("APP_OAUTH_CANCELLED");
   // Query user data and even exchange-response identity are never auth evidence.
   // Verify the issued app session using the existing authenticated /me endpoint.
-  await Auth.setSessionToken(result.sessionToken);
-  if (!current()) { await Auth.removeSessionToken(); throw new Error("APP_OAUTH_CANCELLED"); }
   try {
-    const user = await getMe();
-    if (!user || !current()) throw new Error("APP_OAUTH_NOT_VERIFIED");
-    await Auth.setUserInfo(user);
-    if (!current()) throw new Error("APP_OAUTH_CANCELLED");
-    return user;
+    return await Auth.installNativeAccountSession(result.sessionToken, generation, current, async () => {
+      // Use THIS installation's token, never a concurrently read account token.
+      const verified = await apiCall<{ user: unknown }>("/api/auth/me", {
+        headers: { Authorization: `Bearer ${result.sessionToken}` }, signal,
+      });
+      return Auth.parseAuthenticatedUser(verified.user);
+    });
   } catch {
-    await Promise.allSettled([Auth.removeSessionToken(), Auth.clearUserInfo()]);
-    throw new Error("APP_OAUTH_NOT_VERIFIED");
+    throw new Error(current() ? "APP_OAUTH_NOT_VERIFIED" : "APP_OAUTH_CANCELLED");
   }
 }

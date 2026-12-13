@@ -1,0 +1,3 @@
+# Existing test runner: Python 3.12.3, /usr/bin/chromium 156.0.8078.129.
+# This declaration does not install Python packages or browser binaries.
+playwright==1.65.3

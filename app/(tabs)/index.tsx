@@ -9,6 +9,7 @@ import {
   Pressable,
   Animated,
   useWindowDimensions,
+  Linking,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/screen-container";
@@ -21,8 +22,12 @@ import { USER_NAME_KEY } from "@/app/onboarding";
 import { trpc } from "@/lib/trpc";
 import { useLanguage } from "@/lib/language-provider";
 import { mobileLayout } from "@/lib/mobile-layout";
+import { commandSession } from "@/lib/command-task-runtime";
+import { ApprovalAttemptJournal } from "@/lib/approval-attempt-journal";
+import { getOwnerSessionEpoch, useOwnerSessionEpoch } from "@/lib/owner-session-epoch";
+import { useSystemReducedMotion } from "@/hooks/use-system-reduced-motion";
 import {
-  commandHomeCopy, commandChatPrefill, isCommandAuthError, parseCommandApprovals,
+  commandHomeCopy, commandWeatherIcon, commandChatPrefill, isCommandAuthError, parseCommandApprovals,
   parseCommandMorningBrief, parseCommandDailyBrief, readCommandCloudHealth, performCommandApproval, reconcileCommandApprovals,
   type CommandApproval as Approval, type ApprovalOutcome, type CloudReachability,
 } from "../../lib/command-home-state";
@@ -47,6 +52,7 @@ const C = {
 
 const FONT      = Platform.OS === "ios" ? "Avenir" : undefined;
 const FONT_BOLD = Platform.OS === "ios" ? "Avenir-Heavy" : undefined;
+const approvalJournal = new ApprovalAttemptJournal(AsyncStorage);
 
 // Fixed examples below are labelled explicitly; approvals never use demo data.
 function buildPriorities(t: any) {
@@ -81,6 +87,8 @@ function buildAgentPulse(t: any) {
 export default function DashboardScreen() {
   const router = useRouter();
   const { t, language } = useLanguage();
+  const ownerEpoch = useOwnerSessionEpoch();
+  const reducedMotion = useSystemReducedMotion();
   const { width, fontScale } = useWindowDimensions();
   const { compact } = mobileLayout(width, fontScale);
   const PRIORITIES = buildPriorities(t);
@@ -109,11 +117,25 @@ export default function DashboardScreen() {
     setApprovalFeedback({}); setRetainedApprovals({}); setConfirmedIds(new Set()); setPendingApproval(null);
     approvalInFlight.current = false;
     attemptedIds.current.clear();
-  }, [userName]);
+    const version = contextVersion.current;
+    const current = () => mounted.current && version === contextVersion.current && getOwnerSessionEpoch() === ownerEpoch;
+    void (async () => {
+      try {
+        const session = await commandSession();
+        if (!current()) return;
+        const attempts = await approvalJournal.read(session.owner);
+        if (!current()) return;
+        for (const attempt of attempts) attemptedIds.current.add(attempt.id);
+        setConfirmedIds(new Set(attempts.filter(attempt => attempt.state === "confirmed").map(attempt => attempt.id)));
+        setApprovalFeedback(Object.fromEntries(attempts.filter(attempt => attempt.state !== "confirmed").map(attempt => [attempt.id, { state: attempt.state === "sending" ? "unknown" : attempt.state }])));
+      } catch { /* No local owner fallback; the private query shows sign-in errors. */ }
+    })();
+  }, [userName, ownerEpoch]);
 
   // Subtiele puls animatie op de status dot
   const pulseAnim = useRef(new Animated.Value(1)).current;
   useEffect(() => {
+    if (reducedMotion) return;
     const animation = Animated.loop(
       Animated.sequence([
         Animated.timing(pulseAnim, { toValue: 1.6, duration: 1200, useNativeDriver: true }),
@@ -122,7 +144,7 @@ export default function DashboardScreen() {
     );
     animation.start();
     return () => animation.stop();
-  }, [pulseAnim]);
+  }, [pulseAnim, reducedMotion]);
 
   // Live Morning Briefing via server
   const briefQuery = trpc.higgins.morningBrief.useQuery(
@@ -132,7 +154,9 @@ export default function DashboardScreen() {
 
   // Daily Briefing: weer, nieuws, spreuk
   const dailyQuery = trpc.higgins.dailyBriefing.useQuery(
-    { lang: language, location: weatherLocation },
+    // The current MC route accepts an optional string, not the legacy coords
+    // object. It currently supplies a quote only; do not imply local weather.
+    { lang: language, location: weatherLocation?.name },
     { staleTime: 30 * 60 * 1000, enabled: true }
   );
 
@@ -154,6 +178,11 @@ export default function DashboardScreen() {
       : query.isLoading ? copy.loading : !valid ? copy.contract : copy.empty;
   const approvalMessage = queryMessage(approvalsQuery, parsedApprovals !== null);
   const dailyMessage = queryMessage(dailyQuery, daily !== null);
+  const weatherMessage = !dailyQuery.isError && daily && !daily.weather
+    ? dailyQuery.data?.weatherSource?.status === "unavailable" ? copy.weatherUnavailable : copy.noSource
+    : dailyMessage;
+  const worldNewsMessage = !dailyQuery.isError && daily && dailyQuery.data?.worldNews === null ? copy.noSource : dailyMessage;
+  const techNewsMessage = !dailyQuery.isError && daily && dailyQuery.data?.techNews === null ? copy.noSource : dailyMessage;
   const openChat = (prefill?: string) => {
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     router.push(prefill ? commandChatPrefill(prefill) : "/chat");
@@ -238,20 +267,45 @@ export default function DashboardScreen() {
 
   const handleApproval = useCallback(async (item: Approval, action: "approve" | "reject") => {
     if (!approvalsReady || approvalInFlight.current || attemptedIds.current.has(item.id) || approvalFeedback[item.id]
-      || confirmedIds.has(item.id) || !parsedApprovals?.some(current => current.id === item.id)) return;
+      || confirmedIds.has(item.id) || !parsedApprovals?.some(current => current.id === item.id) || getOwnerSessionEpoch() !== ownerEpoch) return;
     const version = contextVersion.current;
+    const current = () => mounted.current && version === contextVersion.current && getOwnerSessionEpoch() === ownerEpoch;
     approvalInFlight.current = true;
     attemptedIds.current.add(item.id);
     setPendingApproval(item.id);
     setRetainedApprovals(prev => ({ ...prev, [item.id]: item }));
-    const outcome = await performCommandApproval(item, action, () => approvalMutation.mutateAsync({
+    let outcome: ApprovalOutcome = { state: "unknown" };
+    try {
+      const session = await commandSession();
+      if (!current()) return;
+      const attempt = await approvalJournal.claim(session.owner, item, action, current);
+      if (!current() || !attempt) return;
+      if (attempt.state !== "sending") {
+        outcome = { state: attempt.state };
+      } else {
+        // The durable claim must succeed before the one ordinary mutation. Recheck
+        // server-derived owner after storage; a stale card never travels as B.
+        const liveSession = await commandSession();
+        if (!current() || liveSession.owner !== session.owner) return;
+        outcome = await performCommandApproval(item, action, () => {
+          if (!current()) throw new Error("MC_DEVICE_SESSION_REQUIRED");
+          return approvalMutation.mutateAsync({
         approvalId: item.id,
         action,
         agentName: item.agent,
         actionDescription: item.action,
         userName: userName ?? undefined,
-      }));
-    if (!mounted.current || version !== contextVersion.current) return;
+          });
+        });
+        if (!current()) return;
+        // Failure here retains the durable sending/unknown tombstone. It never
+        // converts an acknowledged MC action into a new mutation opportunity.
+        await approvalJournal.finish(session.owner, item.id, outcome, current).catch(() => {});
+      }
+    } catch (error) {
+      outcome = { state: isCommandAuthError(error) ? "auth" : "unknown" };
+    }
+    if (!current()) return;
     approvalInFlight.current = false;
     setPendingApproval(null);
     setApprovalFeedback(prev => ({ ...prev, [item.id]: outcome }));
@@ -263,7 +317,7 @@ export default function DashboardScreen() {
       // refresh must never turn an acknowledged decision into a second mutation.
       void utils.higgins.getPendingApprovals.invalidate({ userName: userName ?? undefined }).catch(() => {});
     }
-  }, [userName, approvalMutation, approvalsReady, approvalFeedback, parsedApprovals, confirmedIds, utils]);
+  }, [userName, ownerEpoch, approvalMutation, approvalsReady, approvalFeedback, parsedApprovals, confirmedIds, utils]);
 
   return (
     <ScreenContainer containerClassName="bg-background">
@@ -283,7 +337,7 @@ export default function DashboardScreen() {
             {/* Weerbadge naast logo */}
             {!compact && daily?.weather && (
               <View style={s.weatherBadge}>
-                <Text style={s.weatherBadgeIcon}>{daily.weather.icon}</Text>
+                <Text style={s.weatherBadgeIcon}>{commandWeatherIcon(daily.weather.icon)}</Text>
                 <Text style={s.weatherBadgeText}>
                   {daily.weather.temperature}°  {daily.weather.location}
                 </Text>
@@ -312,6 +366,14 @@ export default function DashboardScreen() {
             {briefQuery.isLoading || briefQuery.isError || !brief || !brief.brief.trim()
               ? queryMessage(briefQuery, brief !== null) : brief.brief}
           </Text>
+          {((briefQuery.isError && isCommandAuthError(briefQuery.error))
+            || (approvalsQuery.isError && isCommandAuthError(approvalsQuery.error))) && (
+            <Pressable accessibilityRole="button" accessibilityLabel={copy.connect}
+              style={({ pressed }) => [s.briefCta, { minHeight: 44 }, pressed && { opacity: 0.75 }]}
+              onPress={() => router.push("/settings")}>
+              <Text style={s.briefCtaText}>{copy.connect}</Text>
+            </Pressable>
+          )}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t.dashboard.discussWithHiggins}
@@ -328,7 +390,7 @@ export default function DashboardScreen() {
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: expandedSection === "weather" }} onPress={() => toggleSection("weather")} style={s.infoCard}>
           <View style={s.infoCardHeader}>
             <Text style={s.infoCardIcon}>
-              {daily?.weather?.icon ?? "🌡️"}
+              {daily?.weather ? commandWeatherIcon(daily.weather.icon) : "🌡️"}
             </Text>
             <View style={{ flex: 1 }}>
               <Text style={s.infoCardTitle}>
@@ -338,7 +400,7 @@ export default function DashboardScreen() {
                 <Text style={s.infoCardSubtitle}>
                   {daily.weather.temperature}°C · {daily.weather.description} · {daily.weather.location}
                 </Text>
-              ) : <Text style={s.infoCardSubtitle}>{dailyMessage}</Text>}
+              ) : <Text style={s.infoCardSubtitle}>{weatherMessage}</Text>}
             </View>
             <Text style={[s.chevron, expandedSection === "weather" && s.chevronOpen]}>›</Text>
           </View>
@@ -363,13 +425,19 @@ export default function DashboardScreen() {
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>UV {daily.weather.uvIndex}</Text>
-                  <Text style={s.weatherLabel}>{language === "de" ? "UV-Index" : "UV-index"}</Text>
+                  <Text style={s.weatherLabel}>{language === "de" ? "UV-Tagesmaximum" : language === "en" ? "Daily max UV" : "UV-dagmaximum"}</Text>
                 </View>
                 <View style={[s.weatherItem, compact && s.twoColumnItem]}>
                   <Text style={s.weatherValue}>{daily.weather.precipitation} mm</Text>
-                  <Text style={s.weatherLabel}>{language === "de" ? "Niederschlag" : language === "en" ? "Precipitation" : "Neerslag"}</Text>
+                  <Text style={s.weatherLabel}>{language === "de" ? "Niederschlag im aktuellen Intervall" : language === "en" ? "Precipitation in current interval" : "Neerslag huidig interval"}</Text>
                 </View>
               </View>
+              {dailyQuery.data?.weatherSource?.provider === "open-meteo" && (
+                <Text accessibilityRole="link" style={[s.weatherLabel, { marginTop: 12, minHeight: 44, paddingVertical: 12 }]}
+                  onPress={(event) => { event.stopPropagation(); void Linking.openURL("https://open-meteo.com/").catch(() => {}); }}>
+                  {language === "de" ? "Quelle" : language === "en" ? "Source" : "Bron"}: Open-Meteo · Bottighofen
+                </Text>
+              )}
             </View>
           )}
         </Pressable>
@@ -383,7 +451,8 @@ export default function DashboardScreen() {
                 {language === "de" ? "Weltnachrichten" : language === "en" ? "World News" : "Wereldnieuws"}
               </Text>
               <Text style={s.infoCardSubtitle}>
-                {language === "de" ? "Top 3 heute" : language === "en" ? "Top 3 today" : "Top 3 vandaag"}
+                {worldNewsMessage === copy.noSource ? copy.noSource
+                  : language === "de" ? "Top 3 heute" : language === "en" ? "Top 3 today" : "Top 3 vandaag"}
               </Text>
             </View>
             <Text style={[s.chevron, expandedSection === "news" && s.chevronOpen]}>›</Text>
@@ -396,7 +465,7 @@ export default function DashboardScreen() {
                   <Text style={s.newsText}>{headline}</Text>
                 </View>
               ))}
-              {(dailyQuery.isLoading || dailyQuery.isError || !daily?.worldNews.length) && <Text style={s.loadingText}>{dailyMessage}</Text>}
+              {(dailyQuery.isLoading || dailyQuery.isError || !daily?.worldNews.length) && <Text style={s.loadingText}>{worldNewsMessage}</Text>}
             </View>
           )}
         </Pressable>
@@ -410,7 +479,8 @@ export default function DashboardScreen() {
                 {language === "de" ? "KI & Blockchain" : language === "en" ? "AI & Blockchain" : "AI & Blockchain"}
               </Text>
               <Text style={s.infoCardSubtitle}>
-                {language === "de" ? "Neueste Innovationen" : language === "en" ? "Latest innovations" : "Laatste innovaties"}
+                {techNewsMessage === copy.noSource ? copy.noSource
+                  : language === "de" ? "Neueste Innovationen" : language === "en" ? "Latest innovations" : "Laatste innovaties"}
               </Text>
             </View>
             <Text style={[s.chevron, expandedSection === "tech" && s.chevronOpen]}>›</Text>
@@ -423,28 +493,23 @@ export default function DashboardScreen() {
                   <Text style={s.newsText}>{headline}</Text>
                 </View>
               ))}
-              {(dailyQuery.isLoading || dailyQuery.isError || !daily?.techNews.length) && <Text style={s.loadingText}>{dailyMessage}</Text>}
+              {(dailyQuery.isLoading || dailyQuery.isError || !daily?.techNews.length) && <Text style={s.loadingText}>{techNewsMessage}</Text>}
             </View>
           )}
         </Pressable>
 
-        {/* ── Spreuk van de dag ── (alleen tonen als er een quote is) */}
-        {!dailyQuery.isError && daily?.quote?.text ? (
-          <View style={s.quoteCard}>
-            <Text style={s.quoteIcon}>💡</Text>
-            <Text style={s.quoteText}>
-              "{daily.quote.text}"
-            </Text>
-            {daily.quote.author ? (
-              <Text style={s.quoteAuthor}>— {daily.quote.author}</Text>
-            ) : null}
-          </View>
-        ) : dailyQuery.isLoading ? (
-          <View style={s.quoteCard}>
-            <Text style={s.quoteIcon}>💡</Text>
-            <Text style={s.quoteText}>{t.dashboard.quoteLoading}</Text>
-          </View>
-        ) : null}
+        {/* A failed read must not silently remove the quote section. */}
+        <View style={s.quoteCard}>
+          <Text style={s.quoteIcon}>💡</Text>
+          <Text style={s.quoteAuthor}>{copy.quoteTitle}</Text>
+          <Text accessibilityLiveRegion="polite" style={s.quoteText}>
+            {!dailyQuery.isError && daily?.quote?.text ? `"${daily.quote.text}"`
+              : dailyQuery.isLoading ? t.dashboard.quoteLoading : dailyMessage}
+          </Text>
+          {!dailyQuery.isError && daily?.quote?.author ? (
+            <Text style={s.quoteAuthor}>— {daily.quote.author}</Text>
+          ) : null}
+        </View>
 
         {/* ── Goedkeuringen ── */}
         {(approvals.length === 0 || !approvalsReady) && (

@@ -1,6 +1,5 @@
 import { z } from "zod";
-import { COOKIE_NAME } from "../shared/const.js";
-import { getSessionCookieOptions } from "./_core/cookies";
+import { clearSessionCookies } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { router } from "./_core/trpc";
 import { legacyGuardedPublicProcedure as publicProcedure } from "./legacy-execution-guard";
@@ -109,8 +108,7 @@ export const appRouter = router({
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     logout: publicProcedure.mutation(({ ctx }) => {
-      const cookieOptions = getSessionCookieOptions(ctx.req);
-      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+      clearSessionCookies(ctx.req, ctx.res);
       return { success: true } as const;
     }),
   }),

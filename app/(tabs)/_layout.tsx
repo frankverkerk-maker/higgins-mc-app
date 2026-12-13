@@ -56,7 +56,7 @@ export default function TabLayout() {
         tabBarHideOnKeyboard: true,
         tabBarLabelPosition: "below-icon",
         tabBarItemStyle: { minHeight: 48, minWidth: MIN_TOUCH_SIZE },
-        tabBarInactiveTintColor: "#5A6472",
+        tabBarInactiveTintColor: "#8B96A5",
         tabBarLabelStyle: {
           fontSize: layout.tabFontSize,
           fontWeight: "600",

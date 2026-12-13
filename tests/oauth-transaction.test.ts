@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import { EventEmitter } from "node:events";
+import { COOKIE_NAME } from "../shared/const";
 
 const fx = vi.hoisted(() => ({
   exchange: vi.fn(), info: vi.fn(), sign: vi.fn(), upsert: vi.fn(), user: vi.fn(),
@@ -107,6 +108,12 @@ describe("real CC OAuth Express handlers / synthetic provider and DB only", () =
     expect(fx.exchange).toHaveBeenCalledWith("fixture-code", state);
     expect(fx.sign).toHaveBeenCalledWith(syntheticUser.openId, expect.any(Object));
     expect(result.headers.location).not.toContain("fixture-app-session");
+    const sessionCookies = result.headers["set-cookie"].filter((cookie: string) => cookie.startsWith(`${COOKIE_NAME}=`));
+    expect(sessionCookies).toHaveLength(2);
+    expect(sessionCookies[0]).toContain("Domain=.manus.space");
+    expect(sessionCookies[0]).toContain("Expires=Thu, 01 Jan 1970");
+    expect(sessionCookies[1]).toContain(`${COOKIE_NAME}=fixture-app-session`);
+    expect(sessionCookies[1]).not.toContain("Domain=");
     expect((await request(callback, { cookie: cookies(response) })).status).toBe(400);
     expect(fx.exchange).toHaveBeenCalledTimes(1);
   });
@@ -157,6 +164,8 @@ describe("real CC OAuth Express handlers / synthetic provider and DB only", () =
     expect(JSON.parse(Buffer.from(state, "base64").toString()).redirectUri).toBe(`https://${host}/api/oauth/callback`);
     const done = await request(`/api/oauth/callback?code=x&state=${encodeURIComponent(state)}`, { host, cookie: cookies(response) });
     expect(done.headers.location).toBe("https://8081-cc-preview.example.invalid/");
+    const sessionCookie = done.headers["set-cookie"].find((cookie: string) => cookie.startsWith(`${COOKIE_NAME}=fixture-app-session;`));
+    expect(sessionCookie).toBeDefined(); expect(sessionCookie).not.toContain("Domain=");
   });
   it("requires a native verifier held outside the authorization URL and consumes it once", async () => {
     const a = await mobileStart();

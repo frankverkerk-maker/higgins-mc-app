@@ -11,6 +11,7 @@
 import { getDb } from "./db";
 import { pushTokens } from "../drizzle/schema";
 import { eq } from "drizzle-orm";
+import { readBoundedJson, MAX_STATUS_BYTES } from "./server-boundary-policy";
 
 // ─── Token store (database-backed, survives restarts) ────────────────────────
 interface PushTokenRecord {
@@ -77,10 +78,10 @@ export async function registerPushToken(token: string, platform: string, languag
       });
     }
   } catch (err) {
-    console.error("[push] DB upsert mislukt, valt terug op memory:", err);
+    console.error("[push] token persistence failed", { category: "database" });
   }
   pushTokenStore.set(token, { token, platform, registeredAt: new Date().toISOString(), language: lang });
-  console.log(`[push] Token geregistreerd (${platform}, ${lang})`);
+  console.log("[push] token cached", { count: 1 });
 }
 
 /** Load all tokens from DB into memory cache (call at startup) */
@@ -99,7 +100,7 @@ export async function loadPushTokensFromDb() {
     }
     console.log(`[push] ${rows.length} token(s) geladen uit database`);
   } catch (err) {
-    console.error("[push] Kon tokens niet uit DB laden:", err);
+    console.error("[push] token load failed", { category: "database" });
   }
 }
 
@@ -166,26 +167,47 @@ export async function sendExpoPushNotifications(
           "Accept-Encoding": "gzip, deflate",
         },
         body: JSON.stringify(messages),
+        credentials: "omit",
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!response.ok) {
-        console.error(`[push] Expo API fout: ${response.status} ${response.statusText}`);
+        await response.body?.cancel().catch(() => {});
+        allTickets.push(...batch.map(() => failedPushTicket()));
+        console.error("[push] batch failed", { category: "http", status: response.status, failed: batch.length });
         continue;
       }
 
-      const result = await response.json() as { data: ExpoPushTicket[] };
-      allTickets.push(...(result.data ?? []));
-
-      // Log resultaten
-      const ok = result.data?.filter(t => t.status === "ok").length ?? 0;
-      const err = result.data?.filter(t => t.status === "error").length ?? 0;
-      console.log(`[push] Batch verstuurd: ${ok} OK, ${err} fouten`);
+      const result = await readBoundedJson(response, MAX_STATUS_BYTES) as { data?: unknown };
+      const data = Array.isArray(result?.data) && result.data.length <= batch.length ? result.data : [];
+      const tickets: ExpoPushTicket[] = [];
+      for (let index = 0; index < batch.length; index++) {
+        const raw = data[index];
+        if (raw?.status === "ok" && typeof raw.id === "string" && raw.id.length > 0) {
+          tickets.push({ status: "ok", id: raw.id });
+        } else {
+          tickets.push(failedPushTicket());
+          // Only remove a token this local store actually owns. No MC revocation.
+          if (raw?.status === "error" && raw.details?.error === "DeviceNotRegistered" && pushTokenStore.has(batch[index])) {
+            await removePushToken(batch[index]);
+          }
+        }
+      }
+      allTickets.push(...tickets);
+      const accepted = tickets.filter(ticket => ticket.status === "ok").length;
+      console.log("[push] batch outcome", { attempted: batch.length, accepted, failed: batch.length - accepted });
     } catch (err) {
-      console.error("[push] Netwerk fout bij Expo Push:", err);
+      allTickets.push(...batch.map(() => failedPushTicket()));
+      console.error("[push] batch failed", { category: "transport_or_contract", failed: batch.length });
     }
   }
 
   return allTickets;
+}
+
+function failedPushTicket(): ExpoPushTicket {
+  return { status: "error", message: "PUSH_NOT_ACCEPTED" };
 }
 
 // ─── Convenience helpers ──────────────────────────────────────────────────────
