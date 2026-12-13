@@ -490,3 +490,12 @@
 - [ ] Nieuwe webpublicatie van deze reparatiefase afzonderlijk afhandelen; een checkpoint is geen live publicatie.
 - MC-coördinatie wacht op Franks ene beveiligingsbevestiging voor het aanwijzen van zijn werkelijk geverifieerde account als pairing-owner. Geen nieuwe login of technische configuratie door Frank nodig; automatische CC-return/devicesessie blijft nog open.
 - Dependencykwetsbaarheidsscan eindigde zonder resultaat op timeout (exit 124); niet als kwetsbaarheidsvrij afgetekend. Onzekere approvalstatus over volledige herstart en documentspecifieke delegatiebinding blijven open.
+
+## 13 december: definitieve MC-return, daarna gegevensherstel en audit
+- [x] Gedeeld MC-returncontract v1 ontvangen; vaste CC-client/callback, bestaande GH-RP, exacte postMessage-origin/source en eenmalige PKCE-uitwisseling. Geen tweede issuer/app/backend of tweede persoonslogin.
+- [ ] Bestaande CC volledig geverifieerde sessieschrijver, refresh-single-flight en raceveilige logout; CC-accountcache is geen MC-ownerautoriteit.
+- [ ] Additive automatische returnmodus op de bestaande GH-Pages settings; oude app, assets en onafhankelijke main behouden.
+- [ ] Echte client-/helperregressies, veilige volledige suites, tsc/web/serverbuild en geïsoleerde mobiele schermchecks; daarna geteste checkpoint/GitHub/Publicatie met echte ontvangstbewijzen.
+- [ ] EERST bovenstaande lopende aanmeldkoppeling afmaken. DAARNA direct Franks screenshot onderzoeken: 'Unable to load. Data has not been confirmed.' bij briefing/weer/approvals en niet opgehaalde dagquote. Geen echte gegevens door demo's vervangen en Cloud Online niet als functieacceptatie gebruiken.
+- [ ] Aansluitend uitgebreide duurzame ketenaudit uitvoeren en bevestigde defecten proactief herstellen; fysieke biometrie/iPhone/provideracceptatie blijft apart van simulatiebewijs.
+- Historisch: de 0780-CC-versie is werkelijk gepubliceerd op 13 december 11:07; de eerder open publicatiecheckbox bovenaan betreft die oude fase en betekent niet dat deze nieuwe returncode al live is.

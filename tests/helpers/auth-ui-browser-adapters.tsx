@@ -67,6 +67,7 @@ export const withDelay = (_: any, value: any) => value;
 export const runOnJS = (value: any) => value;
 export const queryClient = { async cancelQueries() { fixture.events.push(["cancelQueries"]); }, clear() { fixture.events.push(["clearQueries"]); } };
 export const useQueryClient = () => queryClient;
+export const Linking = { async openURL(url: string) { fixture.events.push(["openURL", url]); } };
 export async function commandSession() { if (!fixture.owner) throw new Error("auth"); return { owner: fixture.owner, headers: { "x-higgins-device-session": "opaque-fixture-only" } }; }
 export const commandTasks = { async clearOwner(owner: string) { fixture.events.push(["clearOwner", owner]); } };
 export const trpc = { higgins: {

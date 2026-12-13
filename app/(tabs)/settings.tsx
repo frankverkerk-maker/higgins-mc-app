@@ -21,7 +21,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import * as Auth from "@/lib/_core/auth";
 import { commandSession, commandTasks } from "@/lib/command-task-runtime";
-import { MC_DEVICE_SESSION_KEY } from "@/lib/mc-device-session";
+import { mcDeviceSessions } from "@/lib/mc-device-session-runtime";
+import { McDeviceSettings } from "@/components/mc-device-settings";
 import { cleanupLocalSession, ownerVoiceCloneKey } from "@/lib/local-session-cleanup";
 import { runOwnerStorageOperation } from "@/lib/owner-storage-queue";
 import { readPickedFileBase64 } from "@/lib/picked-file";
@@ -295,12 +296,15 @@ export default function SettingsScreen() {
     logoutPending.current = true;
     setLoggingOut(true);
     setLogoutConfirm(false);
+    // Fence immediately; capture the old stored owner before queueing its purge.
+    const deviceLogout = mcDeviceSessions.logout().then(
+      owner => ({ owner, failed: false }),
+      () => ({ owner: null, failed: true }),
+    );
     Auth.invalidateAuthState();
-    // Capture only the currently valid local partition, never infer an owner
-    // from display-name, cached app user, Admin role or a fabricated identity.
-    let owner: string | null = null;
-    try { owner = (await commandSession()).owner; } catch { /* Preserve unknown owners. */ }
     try {
+      const captured = await deviceLogout;
+      const owner = captured.owner;
       await queryClient.cancelQueries();
       queryClient.clear();
       const results = await Promise.allSettled([
@@ -309,9 +313,7 @@ export default function SettingsScreen() {
           owner,
           storage: AsyncStorage,
           removeDeviceSession: async () => {
-            if (Platform.OS === "web") {
-              if (typeof window !== "undefined") window.sessionStorage.removeItem(MC_DEVICE_SESSION_KEY);
-            } else await SecureStore.deleteItemAsync(MC_DEVICE_SESSION_KEY);
+            if (captured.failed) throw new Error("MC_SESSION_PURGE_UNCONFIRMED");
           },
           clearOwnerRequests: async activeOwner => {
             // The command owner implements this on the existing client so late
@@ -372,8 +374,8 @@ export default function SettingsScreen() {
           </View>
         </Pressable>
 
+        <McDeviceSettings language={language} />
         <View style={s.section}>
-          <Text style={s.rowSub}>{localText("Persoonlijke MC-aanmelding is nog een aparte gate. De bestaande passkey-terugkeer naar Command Center is niet aangetoond.", "Persönliche MC-Anmeldung bleibt eine separate Voraussetzung. Passkey-Rückkehr zu Command Center ist nicht nachgewiesen.", "Personal MC sign-in remains a separate gate. The passkey return to Command Center has not been verified.")}</Text>
           {notice && <Text accessibilityRole="alert" style={[s.rowSub, { color: C.red, marginTop: 10 }]}>{notice}</Text>}
         </View>
         {/* ── Taal ── */}

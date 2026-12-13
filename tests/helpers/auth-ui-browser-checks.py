@@ -40,11 +40,25 @@ with sync_playwright() as p:
     body=page.locator('body').inner_text()
     assert 'Local Fixture' in body and 'Lokaal' in body, {'body':body,'errors':errors}
     assert 'Admin' not in body and 'admin@carpediem.com' not in body and 'Online' not in body
-    assert 'Niet getest' in body and 'aparte gate' in body
+    assert 'Niet getest' in body and 'Persoonlijke MC-aanmelding' in body and 'Nog geen geverifieerde MC-apparaatsessie' in body
     logout_dialog()
     click_text('Annuleren')
     assert not page.evaluate('window.__authFixture.events.some(e => ["remove","clearOwner","clearQueries"].includes(e[0]) || (e[0]==="api" && e[1]==="/api/auth/logout"))')
     record('web logout cancel has no removal/auth effects; no fictitious Admin/Online')
+    page.get_by_role('button', name='Open web Command Center', exact=True).click()
+    assert page.evaluate('window.__authFixture.events.some(e=>e[0]==="openURL" && e[1]==="https://higginsmc-fzaggof9.manus.space/settings")')
+    assert not page.evaluate('window.__authFixture.events.some(e=>e[0]==="api" && e[1].includes("/device/return"))')
+    record('preview offers fixed published CC entry without issuer call or authority fabrication')
+    page.evaluate('''() => {
+      const now=Date.now();
+      window.sessionStorage.setItem('higgins_mc_device_session_v1',JSON.stringify({
+        origin:'https://higgins-dash-bbdpujw2.manus.space',ownerId:'owner-fixture-A',deviceId:'device-fixture-A',
+        paired:true,authenticatedAt:now,
+        accessToken:'opaque-fixture-only',refreshToken:'opaque-refresh-fixture-only',
+        accessExpiresAt:now+300000,refreshExpiresAt:now+3600000,
+        scopes:['cc:command:delegate','cc:contact:create','cc:approval:read','cc:agent:command','cc:document:upload']
+      }));
+    }''')
     logout_dialog()
     confirm_logout()
     page.wait_for_timeout(200)
@@ -56,6 +70,7 @@ with sync_playwright() as p:
     assert ['remove','higgins_docs_hidden_v1:owner-fixture-A'] in events
     assert not any(e[0]=='remove' and e[1] in ['higgins_chat_history_v2','higgins_docs_library','@higgins_offline_queue'] for e in events)
     assert ['api','/api/auth/logout','POST'] in events
+    assert page.evaluate('window.sessionStorage.getItem("higgins_mc_device_session_v1")') is None
     record('web logout confirm invokes existing app logout and active-owner cleanup only')
 
     load(setup='''() => { window.__authFixture.user={id:7,openId:'fixture-verified',name:'Verified Fixture',email:'verified@example.invalid',loginMethod:'fixture',lastSignedIn:'2026-12-12T00:00:00Z'}; }''')

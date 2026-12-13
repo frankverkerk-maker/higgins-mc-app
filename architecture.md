@@ -17,3 +17,13 @@ De bestaande twee beheerde ontwikkelprocessen zijn `api` op3000 en `metro` op808
 ## Validatie
 
 Gerichte regressies gebruiken echte handlers/schema's en geïsoleerde externe grenzen. De standaard Vitest-run is begrensd en hermetisch. Web- en serverbuild, TypeScript, route-/touchcontrole en daadwerkelijke publicatieversie worden afzonderlijk vastgelegd. Tests schrijven nooit naar de gedeelde productie-DB en starten geen echte providers, notificaties of financiële acties.
+
+## Gedeelde MC-return v1 — 13 december
+
+Het definitieve MC-contract gebruikt uitsluitend de bestaande MC-engine met `/api/device/return/{begin,authorize,rp/options,rp/verify,exchange}`. De huidige CC-webclient is `higgins-command-center-web` met vaste returnlocatie `https://higginsmc-fzaggof9.manus.space/settings`. De bestaande GitHub-RP (`frankverkerk-maker.github.io`, bestaande `gh-pages`-settings) krijgt alleen een additive returnmodus. Geen app, passkeys of onafhankelijke GitHub-main wordt vervangen.
+
+CC bewaart een cryptografische state/PKCE-verifier uitsluitend in de actieve lokale transactie, reserveert het echte autorisatievenster tijdens de drukactie en accepteert alleen MC-origin én de exacte Window-referentie. Geheime grants/codes/bundles staan nooit in URL's, logs of displaycache. Eén uitwisseling wordt vóór await geclaimd en nooit automatisch herhaald. COOP-/popupverlies faalt gesloten; het leidt niet tot lossere sourcechecks of polling zonder code.
+
+De centrale MC-sessiemanager schrijft één volledig door echte MC-status gevalideerd record op de bestaande device-key, met server-owner/device/scopes/expiry, access en refresh. Alle writes/purges delen dezelfde opslagqueue en generatie/revisiefences. Refresh is single-flight en houdt de absolute eindtijd; onzekerheid leidt niet tot een tweede refresh. Logout blokkeert onmiddellijk, capturet de oude opslagowner vóór het wissen en laat late callbacks niets herinstalleren. De afzonderlijke CC-account/displaycache wordt niet als MC-owner gebruikt of blind met een MC-ID vergeleken.
+
+De nieuwe automatische return is webgebonden; native secure storage wordt wel door dezelfde manager beheerd maar native browserreturn, persoonlijke biometrie en fysieke iPhoneacceptatie zijn geen bewezen webtestresultaat. De issuer-/helper-/CC-publicatie en persoonlijke WebAuthn blijven afzonderlijke acceptatiepoorten.
